@@ -135,7 +135,10 @@ docker run --rm --network "$REDE" \
   || { tail -5 "$PASTA/storage.log" >&2; erro "as migrations do Storage falharam"; }
 
 echo "5/6 Restaurando com o comando padrão..."
-DESTINO="postgresql://postgres:$SENHA@localhost:$PORTA/postgres"
+# No container local, o destino é o supabase_admin (superusuário da imagem): as tabelas dos vector
+# buckets do Storage (storage.buckets_vectors, storage.vector_indexes) não aceitam escrita do postgres,
+# e backups antigos trazem um COPY delas mesmo vazias. O container só existe nesta máquina.
+DESTINO="postgresql://supabase_admin:$SENHA@localhost:$PORTA/postgres"
 # psql do computador (17 ou mais novo, como o pg_dump do backup) ou o da imagem, com a pasta
 # do backup montada: a linha de comando é a mesma nos dois casos.
 versao_psql="$(psql --version 2>/dev/null | grep -oE '[0-9]+' | head -1 || true)"
@@ -149,7 +152,7 @@ else
   }
   echo "    psql da imagem supabase/postgres:$IMAGEM"
 fi
-echo "    psql \"postgresql://postgres:***@localhost:$PORTA/postgres\" \\"
+echo "    psql \"postgresql://supabase_admin:***@localhost:$PORTA/postgres\" \\"
 echo "      --single-transaction -v ON_ERROR_STOP=1 \\"
 echo "      -f roles.sql -f schema.sql \\"
 echo "      -c 'SET session_replication_role = replica' \\"
