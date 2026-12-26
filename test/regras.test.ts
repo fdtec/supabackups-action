@@ -6,6 +6,7 @@ import {
   ajustarScript,
   ConexaoInvalida,
   ContadorCopy,
+  FiltroCopyVazio,
   lerConexao,
   lerLinhasPsql,
   lerSegredos,
@@ -161,5 +162,57 @@ describe("script da Supabase CLI 3.7.0", () => {
 
   it("recusa script em formato desconhecido", () => {
     expect(() => ajustarScript("#!/bin/bash\npg_dump\n")).toThrow();
+  });
+});
+
+describe("FiltroCopyVazio", () => {
+  function filtrar(linhas: string[]) {
+    const filtro = new FiltroCopyVazio();
+    const saida = [...linhas.flatMap((l) => filtro.linha(l)), ...filtro.fim()];
+    return { saida, omitidos: filtro.omitidos };
+  }
+
+  it("tira só os blocos COPY sem linhas e mantém o resto na ordem", () => {
+    const { saida, omitidos } = filtrar([
+      "SET session_replication_role = replica;",
+      'COPY "storage"."buckets_vectors" ("id", "type") FROM stdin;',
+      "\\.",
+      "",
+      'COPY "public"."clientes" ("id", "nome") FROM stdin;',
+      "1\tAna",
+      "\\.",
+      "",
+      'COPY "storage"."vector_indexes" ("id") FROM stdin;',
+      "\\.",
+      "RESET ALL;",
+    ]);
+    expect(omitidos).toBe(2);
+    expect(saida).toEqual([
+      "SET session_replication_role = replica;",
+      "",
+      'COPY "public"."clientes" ("id", "nome") FROM stdin;',
+      "1\tAna",
+      "\\.",
+      "",
+      "RESET ALL;",
+    ]);
+  });
+
+  it("não confunde uma linha de dado parecida com COPY dentro de um bloco", () => {
+    const dump = [
+      'COPY "public"."notas" ("texto") FROM stdin;',
+      "primeira nota",
+      'COPY "public"."x" FROM stdin;',
+      "\\.",
+    ];
+    const { saida, omitidos } = filtrar(dump);
+    expect(omitidos).toBe(0);
+    expect(saida).toEqual(dump);
+  });
+
+  it("devolve um COPY pendente no fim do arquivo", () => {
+    expect(filtrar(['COPY "public"."t" FROM stdin;']).saida).toEqual([
+      'COPY "public"."t" FROM stdin;',
+    ]);
   });
 });

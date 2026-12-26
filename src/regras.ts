@@ -1,6 +1,6 @@
 /**
  * Partes puras da action: leitura da connection string, escolha do secret, contagem de linhas
- * dos blocos COPY, ajuste do script da Supabase CLI e limpeza de mensagens de erro.
+ * dos blocos COPY, filtro dos COPY vazios, ajuste do script da Supabase CLI e limpeza de mensagens de erro.
  * Testes em test/regras.test.ts (bun test).
  */
 
@@ -166,6 +166,49 @@ export class ContadorCopy {
     return [...this.tabelas].sort(
       (a, b) => a.schema.localeCompare(b.schema) || a.tabela.localeCompare(b.tabela),
     );
+  }
+}
+
+/**
+ * Tira do data.sql os blocos COPY sem nenhuma linha (`COPY ... FROM stdin;` seguido direto de `\.`).
+ * Eles não carregam dado, e alguns são de tabelas da plataforma em que o usuário postgres não
+ * escreve (ex.: storage.buckets_vectors): o COPY vazio faria o comando padrão de restauração
+ * falhar. O manifesto continua listando essas tabelas, com 0 linhas.
+ */
+export class FiltroCopyVazio {
+  private pendente: string | null = null;
+  private dentroDoBloco = false;
+  omitidos = 0;
+
+  /** Recebe uma linha do data.sql e devolve as linhas que ficam, na ordem. */
+  linha(texto: string): string[] {
+    if (this.pendente !== null) {
+      const inicio = this.pendente;
+      this.pendente = null;
+      if (texto === "\\.") {
+        this.omitidos++;
+        return [];
+      }
+      this.dentroDoBloco = true;
+      return [inicio, texto];
+    }
+    if (this.dentroDoBloco) {
+      // Dentro de um bloco, toda linha é dado até o \. (mesmo uma que pareça um COPY).
+      if (texto === "\\.") this.dentroDoBloco = false;
+      return [texto];
+    }
+    if (INICIO_COPY.test(texto)) {
+      this.pendente = texto;
+      return [];
+    }
+    return [texto];
+  }
+
+  /** Fim do arquivo: devolve o que ainda estiver guardado. */
+  fim(): string[] {
+    const resto = this.pendente === null ? [] : [this.pendente];
+    this.pendente = null;
+    return resto;
   }
 }
 

@@ -17,7 +17,7 @@
  * arquivo criptografado (que ele não abre), contagens e mensagens de erro já sem segredos.
  */
 import { createReadStream } from "node:fs";
-import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -27,6 +27,7 @@ import {
   type Conexao,
   ConexaoInvalida,
   ContadorCopy,
+  FiltroCopyVazio,
   lerConexao,
   lerLinhasPsql,
   lerSegredos,
@@ -140,6 +141,33 @@ async function contarLinhas(caminho: string) {
 }
 
 /**
+ * Regrava o data.sql sem os blocos COPY vazios (FiltroCopyVazio). Lê e escreve em pedaços,
+ * separando só por \n, para não mexer em nenhum outro byte do arquivo.
+ */
+async function tirarCopyVazios(caminho: string): Promise<number> {
+  const filtro = new FiltroCopyVazio();
+  const temporario = `${caminho}.filtrado`;
+  const saida = Bun.file(temporario).writer();
+  const escrever = (linhas: string[]) => {
+    for (const linha of linhas) saida.write(`${linha}\n`);
+  };
+  const decodificador = new TextDecoder();
+  let resto = "";
+  for await (const pedaco of createReadStream(caminho)) {
+    resto += decodificador.decode(pedaco as Uint8Array, { stream: true });
+    const linhas = resto.split("\n");
+    resto = linhas.pop() ?? "";
+    for (const linha of linhas) escrever(filtro.linha(linha));
+  }
+  resto += decodificador.decode();
+  escrever(filtro.fim());
+  if (resto) saida.write(resto);
+  await saida.end();
+  await rename(temporario, caminho);
+  return filtro.omitidos;
+}
+
+/**
  * supabase db dump com o usuário de leitura. O script da CLI faz `SET ROLE postgres`
  * (--role "postgres"), que o supabackups_leitura não pode. Então a CLI só gera o script
  * (--dry-run), com os filtros da Supabase, e ele roda aqui sem essa linha, com o pg_dump local,
@@ -203,7 +231,9 @@ async function backup(token: string, job: Job, conexao: Conexao, chaveAge: strin
     await despejar(conexao, pasta, ["--keep-comments"], arquivos.schema);
     await despejar(conexao, pasta, ["--data-only", "--use-copy"], arquivos.data);
 
+    // Conta antes de filtrar: as tabelas vazias continuam no manifesto, com 0 linhas.
     const tabelas = await contarLinhas(arquivos.data);
+    const copyVaziosOmitidos = await tirarCopyVazios(arquivos.data);
     const cabecalho = (await readFile(arquivos.schema, "utf8")).slice(0, 4000);
     const versaoCli = (await rodar(["supabase", "--version"])).trim();
     const versaoPgDump = (await rodar(["pg_dump", "--version"])).trim();
@@ -222,6 +252,7 @@ async function backup(token: string, job: Job, conexao: Conexao, chaveAge: strin
       versaoPgDump,
       qtdTabelas: tabelas.length,
       totalLinhas: tabelas.reduce((soma, t) => soma + t.linhas, 0),
+      copyVaziosOmitidos,
       arquivos: resumoArquivos,
       tabelas,
     };
