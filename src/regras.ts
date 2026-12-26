@@ -1,0 +1,228 @@
+/**
+ * Partes puras da action: leitura da connection string, escolha do secret, contagem de linhas
+ * dos blocos COPY, ajuste do script da Supabase CLI e limpeza de mensagens de erro.
+ * Testes em test/regras.test.ts (bun test).
+ */
+
+// ---------------------------------------------------------------------------
+// Connection string e secrets
+// ---------------------------------------------------------------------------
+
+export const USUARIO_LEITURA = "supabackups_leitura";
+
+/** Erro com mensagem que pode ir para o painel (nunca leva a connection string). */
+export class ConexaoInvalida extends Error {}
+
+const FORMATO =
+  /^postgres(?:ql)?:\/\/([^:/?#\s]+):(.+)@([^@/?#:\s]+):(\d+)\/([^/?#\s]+)(?:\?\S*)?$/;
+const HOST_POOLER = /^[a-z0-9-]+\.pooler\.supabase\.com$/;
+
+function decodificar(valor: string): string {
+  try {
+    return decodeURIComponent(valor);
+  } catch {
+    return valor;
+  }
+}
+
+export interface Conexao {
+  /** URL normalizada, com usuário e senha codificados, para a Supabase CLI. */
+  url: string;
+  /** A mesma URL sem a senha, para o psql (a senha vai por PGPASSWORD). */
+  urlSemSenha: string;
+  senha: string;
+  host: string;
+}
+
+/**
+ * Confere se é a connection string do Session Pooler do próprio projeto, com o usuário de
+ * leitura (mesmas regras da tela de cadastro e do PRD), e devolve a URL normalizada.
+ */
+export function lerConexao(texto: string, ref: string): Conexao {
+  const partes = FORMATO.exec(texto.trim());
+  if (!partes) {
+    throw new ConexaoInvalida(
+      "Connection string inválida. Use o formato postgresql://usuario:senha@host:5432/postgres.",
+    );
+  }
+  const [, usuario = "", senhaBruta = "", host = "", porta = "", banco = ""] = partes;
+  const senha = decodificar(senhaBruta);
+  if (senha === "" || /^\[.*\]$/.test(senha)) {
+    throw new ConexaoInvalida("Troque [YOUR-PASSWORD] pela senha do usuário supabackups_leitura.");
+  }
+  const hostNormal = host.toLowerCase();
+  if (!HOST_POOLER.test(hostNormal)) {
+    throw new ConexaoInvalida(
+      "Use a connection string do Session Pooler (host terminado em .pooler.supabase.com).",
+    );
+  }
+  if (porta !== "5432") {
+    throw new ConexaoInvalida("Use a porta 5432 do Session Pooler, não a 6543.");
+  }
+  const esperado = `${USUARIO_LEITURA}.${ref}`;
+  if (decodificar(usuario) !== esperado) {
+    throw new ConexaoInvalida(`O usuário da connection string deve ser ${esperado}.`);
+  }
+  const url =
+    `postgresql://${encodeURIComponent(esperado)}:${encodeURIComponent(senha)}` +
+    `@${hostNormal}:5432/${encodeURIComponent(decodificar(banco))}`;
+  const urlSemSenha = `postgresql://${encodeURIComponent(esperado)}@${hostNormal}:5432/${encodeURIComponent(decodificar(banco))}`;
+  return { url, urlSemSenha, senha, host: hostNormal };
+}
+
+/**
+ * Lê o JSON dos secrets do repositório (`toJSON(secrets)` no workflow) e devolve o valor de um
+ * deles. O nome vem do painel (ex.: SUPABACKUPS_DB_<REF>).
+ */
+export function lerSegredos(json: string | undefined): Record<string, string> {
+  if (!json?.trim()) {
+    throw new Error('Passe os secrets do repositório à action: segredos: ${{ toJSON(secrets) }}.');
+  }
+  let valor: unknown;
+  try {
+    valor = JSON.parse(json);
+  } catch {
+    throw new Error("O input segredos não é um JSON válido. Use ${{ toJSON(secrets) }}.");
+  }
+  if (!valor || typeof valor !== "object" || Array.isArray(valor)) {
+    throw new Error("O input segredos não é um JSON válido. Use ${{ toJSON(secrets) }}.");
+  }
+  return Object.fromEntries(
+    Object.entries(valor).filter((par): par is [string, string] => typeof par[1] === "string"),
+  );
+}
+
+export function segredo(segredos: Record<string, string>, nome: string, dica: string): string {
+  const valor = segredos[nome]?.trim();
+  if (!valor) throw new ConexaoInvalida(`O secret ${nome} não está no repositório. ${dica}`);
+  return valor;
+}
+
+// ---------------------------------------------------------------------------
+// Manifesto
+// ---------------------------------------------------------------------------
+
+export interface TabelaContada {
+  schema: string;
+  tabela: string;
+  linhas: number;
+}
+
+/** Separa `schema.tabela`, com ou sem aspas ("auth"."users", public."Pedidos"). */
+export function separarIdentificador(texto: string): { schema: string; tabela: string } {
+  const partes: string[] = [];
+  let atual = "";
+  let aspas = false;
+  for (let i = 0; i < texto.length; i++) {
+    const c = texto[i];
+    if (aspas) {
+      if (c === '"' && texto[i + 1] === '"') {
+        atual += '"';
+        i++;
+      } else if (c === '"') {
+        aspas = false;
+      } else {
+        atual += c;
+      }
+    } else if (c === '"') {
+      aspas = true;
+    } else if (c === ".") {
+      partes.push(atual);
+      atual = "";
+    } else {
+      atual += c;
+    }
+  }
+  partes.push(atual);
+  if (partes.length === 1) return { schema: "public", tabela: partes[0] ?? "" };
+  return { schema: partes[0] ?? "", tabela: partes.slice(1).join(".") };
+}
+
+const INICIO_COPY = /^COPY (.+?)(?: \(.*\))? FROM stdin;$/;
+
+/**
+ * Conta as linhas de cada bloco COPY ... FROM stdin; ... \. do data.sql (pg_dump com --use-copy).
+ * No formato texto do COPY cada linha é um registro: quebras dentro dos valores viram \n.
+ */
+export class ContadorCopy {
+  private atual: TabelaContada | null = null;
+  readonly tabelas: TabelaContada[] = [];
+
+  linha(texto: string): void {
+    if (this.atual) {
+      if (texto === "\\.") {
+        this.tabelas.push(this.atual);
+        this.atual = null;
+      } else {
+        this.atual.linhas++;
+      }
+      return;
+    }
+    const inicio = INICIO_COPY.exec(texto);
+    if (inicio?.[1]) this.atual = { ...separarIdentificador(inicio[1]), linhas: 0 };
+  }
+
+  resultado(): TabelaContada[] {
+    return [...this.tabelas].sort(
+      (a, b) => a.schema.localeCompare(b.schema) || a.tabela.localeCompare(b.tabela),
+    );
+  }
+}
+
+/** Versão do Postgres no cabeçalho do pg_dump (schema.sql com --keep-comments). */
+export function versaoDoDump(cabecalho: string): string | null {
+  return /^-- Dumped from database version (\S+)/m.exec(cabecalho)?.[1] ?? null;
+}
+
+// ---------------------------------------------------------------------------
+// Supabase CLI, psql e mensagens
+// ---------------------------------------------------------------------------
+
+/**
+ * Ajusta o script que `supabase db dump --dry-run` imprime: tira o `--role "postgres"` (o usuário
+ * de leitura não pode assumir esse papel) e a linha `export PGPASSWORD=...` (a senha vai pelo
+ * ambiente). Se o formato da CLI mudar, falha em vez de seguir às cegas.
+ */
+export function ajustarScript(script: string): string {
+  const linhas = script.split("\n");
+  const ehPapel = (l: string) => /^\s*--role "postgres" \\$/.test(l);
+  const ehSenha = (l: string) => l.startsWith("export PGPASSWORD=");
+  if (
+    !linhas[0]?.startsWith("#!") ||
+    linhas.filter(ehPapel).length !== 1 ||
+    linhas.filter(ehSenha).length !== 1
+  ) {
+    throw new Error("O script da Supabase CLI mudou de formato; revise ajustarScript.");
+  }
+  return linhas.filter((l) => !ehPapel(l) && !ehSenha(l)).join("\n");
+}
+
+/** Separador de campos do psql (-A -t -F): o caractere de controle "unit separator". */
+export const SEPARADOR_PSQL = "\x1f";
+
+/** Linhas do `psql -A -t -F <SEPARADOR_PSQL>` com os nomes das colunas na ordem da consulta. */
+export function lerLinhasPsql(saida: string, colunas: string[]): Record<string, string>[] {
+  return saida
+    .split("\n")
+    .map((l) => l.replace(/\r$/, ""))
+    .filter((l) => l !== "")
+    .map((l) => {
+      const valores = l.split(SEPARADOR_PSQL);
+      return Object.fromEntries(colunas.map((nome, i) => [nome, valores[i] ?? ""]));
+    });
+}
+
+/**
+ * Tira de uma mensagem de erro qualquer connection string, link assinado e os segredos dados, e
+ * encurta. Vai para o log e para o painel.
+ */
+export function limparErro(mensagem: string, segredos: string[], limite = 500): string {
+  let texto = mensagem
+    .replace(/postgres(?:ql)?:\/\/\S+/gi, "postgresql://***")
+    .replace(/https?:\/\/\S*X-Amz-\S*/gi, "https://***");
+  for (const s of segredos) {
+    if (s.length >= 4) texto = texto.split(s).join("***");
+  }
+  texto = texto.replace(/\s+/g, " ").trim();
+  return texto.length > limite ? `${texto.slice(0, limite - 1)}…` : texto;
+}
