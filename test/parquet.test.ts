@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 
 import {
   agruparCatalogo,
+  agruparChaves,
   campoCopy,
   chaveTabela,
   type ColunaCatalogo,
@@ -74,6 +75,12 @@ describe("tipoParquet", () => {
     });
     expect(tipoParquet("a", coluna("geometry"), "c0").coluna.texto).toBe(true);
     expect(tipoParquet("a", coluna("_int4"), "c0").coluna.texto).toBe(true);
+    // O Parquet perderia o fuso escrito do timetz.
+    expect(tipoParquet("a", coluna("timetz"), "c0")).toEqual({
+      coluna: { nome: "a", tipo: "timetz", tipoParquet: "VARCHAR", texto: true },
+      expressao: "c0",
+    });
+    expect(tipoParquet("a", coluna("time"), "c0").coluna.tipoParquet).toBe("TIME");
   });
 
   it("textos e enums viram VARCHAR sem a marca de texto", () => {
@@ -152,5 +159,18 @@ describe("planoParquet", () => {
       { nome: 'nome "x"', tipo: "text", tipoParquet: "VARCHAR", texto: false },
     ]);
     expect(plano.sql).toContain("SELECT c0 AS");
+  });
+});
+
+describe("agruparChaves", () => {
+  it("agrupa as colunas da chave primária por tabela, na ordem da consulta", () => {
+    const chaves = agruparChaves([
+      { schema: "public", tabela: "itens", nome: "pedido_id" },
+      { schema: "public", tabela: "itens", nome: "linha" },
+      { schema: "auth", tabela: "users", nome: "id" },
+    ]);
+    expect(chaves.get(chaveTabela("public", "itens"))).toEqual(["pedido_id", "linha"]);
+    expect(chaves.get(chaveTabela("auth", "users"))).toEqual(["id"]);
+    expect(chaves.get(chaveTabela("public", "sem_chave"))).toBeUndefined();
   });
 });

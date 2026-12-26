@@ -25,7 +25,7 @@ permissão de escrita) e manda o resultado ao painel.
 
 - A connection string e a senha do banco: ficam nos secrets do seu repositório e são mascaradas no log.
 - O conteúdo do banco: o painel recebe só os arquivos já criptografados, que só a sua chave privada
-  abre, e o manifesto: nomes de tabelas e colunas, tipos, contagens de linhas e tamanhos.
+  abre, e o manifesto: nomes de tabelas e colunas, tipos, chaves primárias, contagens de linhas e tamanhos.
 
 ## Uso
 

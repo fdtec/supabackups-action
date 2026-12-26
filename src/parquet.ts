@@ -163,7 +163,6 @@ const DIRETOS: Record<string, string> = {
   timestamp: "TIMESTAMP",
   timestamptz: "TIMESTAMPTZ",
   time: "TIME",
-  timetz: "TIMETZ",
   json: "JSON",
   jsonb: "JSON",
 };
@@ -174,7 +173,8 @@ const TEXTOS = new Set(["text", "varchar", "bpchar", "char", "name", "citext"]);
 /**
  * Tipo da coluna no Parquet e a expressão do DuckDB que converte o campo em texto. Sem catálogo
  * (coluna não achada), ou sem equivalente (interval, arrays, geometria, inet, money...), fica texto.
- * O interval fica em texto porque o Parquet não aceita intervalos negativos.
+ * O interval fica em texto porque o Parquet não aceita intervalos negativos, e o timetz porque o
+ * Parquet guarda só o instante em UTC e perde o fuso escrito (10:00-03 voltaria como 13:00+00).
  */
 export function tipoParquet(
   nome: string,
@@ -239,6 +239,35 @@ export const COLUNAS_CATALOGO = [
   "categoria",
   "formatoBase",
 ];
+
+/**
+ * Colunas da chave primária de cada tabela, na ordem da chave. Só lê o catálogo. O Explorador de
+ * backup usa a chave para casar as linhas ao comparar dois backups.
+ */
+export const CONSULTA_CHAVES = `select n.nspname, c.relname, a.attname
+from pg_catalog.pg_index i
+join pg_catalog.pg_class c on c.oid = i.indrelid
+join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+cross join lateral unnest(i.indkey) with ordinality as k(attnum, posicao)
+join pg_catalog.pg_attribute a on a.attrelid = c.oid and a.attnum = k.attnum
+where i.indisprimary and c.relkind in ('r', 'p')
+  and n.nspname not in ('pg_catalog', 'information_schema')
+  and n.nspname not like 'pg\\_%'
+order by 1, 2, k.posicao`;
+
+export const COLUNAS_CHAVES = ["schema", "tabela", "nome"];
+
+/** Linhas da CONSULTA_CHAVES agrupadas por tabela, com as colunas na ordem da chave. */
+export function agruparChaves(linhas: Record<string, string>[]): Map<string, string[]> {
+  const porTabela = new Map<string, string[]>();
+  for (const l of linhas) {
+    const chave = chaveTabela(l["schema"] ?? "", l["tabela"] ?? "");
+    const colunas = porTabela.get(chave) ?? [];
+    colunas.push(l["nome"] ?? "");
+    porTabela.set(chave, colunas);
+  }
+  return porTabela;
+}
 
 export function chaveTabela(schema: string, tabela: string): string {
   return `${schema}\u0000${tabela}`;

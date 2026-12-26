@@ -41,11 +41,14 @@ import {
 } from "./regras.ts";
 import {
   agruparCatalogo,
+  agruparChaves,
   chaveTabela,
   type ColunaCatalogo,
   type ColunaParquet,
   COLUNAS_CATALOGO,
+  COLUNAS_CHAVES,
   CONSULTA_CATALOGO,
+  CONSULTA_CHAVES,
   lerCabecalhoCopy,
   linhaCopyParaJson,
   literal,
@@ -243,6 +246,8 @@ interface ArquivoTabela {
 
 interface TabelaNoManifesto extends TabelaContada {
   colunas: ColunaParquet[];
+  /** Colunas da chave primária, na ordem da chave; [] se a tabela não tem (ou o catálogo falhou). */
+  chavePrimaria: string[];
   /** null: tabela vazia (não gera arquivo) ou exportação que falhou (com erro). */
   arquivo: ArquivoTabela | null;
   erro?: string;
@@ -415,6 +420,12 @@ async function exportarTabelas(
   } catch (erro) {
     console.log(`  catálogo indisponível, as tabelas saem só como texto: ${erroLimpo(erro)}`);
   }
+  let chaves = new Map<string, string[]>();
+  try {
+    chaves = agruparChaves(await psql(conexao, CONSULTA_CHAVES, COLUNAS_CHAVES));
+  } catch (erro) {
+    console.log(`  chaves primárias indisponíveis: ${erroLimpo(erro)}`);
+  }
   const pastaTabelas = join(pasta, "tabelas");
   await mkdir(pastaTabelas, { recursive: true });
 
@@ -424,7 +435,8 @@ async function exportarTabelas(
     const colunas = [...(colunasDoCatalogo?.keys() ?? [])].map(
       (nome, i) => tipoParquet(nome, colunasDoCatalogo?.get(nome), `c${i}`).coluna,
     );
-    resultado.set(chaveTabela(t.schema, t.tabela), { ...t, colunas, arquivo: null });
+    const chavePrimaria = chaves.get(chaveTabela(t.schema, t.tabela)) ?? [];
+    resultado.set(chaveTabela(t.schema, t.tabela), { ...t, colunas, chavePrimaria, arquivo: null });
   }
 
   let blocos: Bloco[] = [];
