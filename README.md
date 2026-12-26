@@ -44,6 +44,38 @@ painel. A action usa só o `SUPABACKUPS_WORKER_TOKEN` e os `SUPABACKUPS_DB_<REF>
 | `painel-url` | URL do painel | Endereço das funções do painel |
 | `postgres-versao` | `17` | Versão principal do `pg_dump` (igual ou mais nova que a dos seus projetos) |
 
+## Restaurar um backup
+
+O painel mostra os comandos no assistente de restauração (botão **Restaurar** em cada backup). O
+comando padrão, igual para todos os destinos:
+
+```bash
+age -d -i supabackups-chave.txt <data-hora>.tar.gz.age | tar -xz
+
+psql "<connection string de destino>" \
+  --single-transaction -v ON_ERROR_STOP=1 \
+  -f roles.sql -f schema.sql \
+  -c 'SET session_replication_role = replica' \
+  -f data.sql
+```
+
+Para restaurar num banco local e conferir as linhas de cada tabela com o `manifest.json`, use o
+`restaurar-local.sh` (Linux ou WSL2 no Windows, com Docker, `age` e `jq`):
+
+```bash
+sudo apt-get install -y age jq          # e o Docker: curl -fsSL https://get.docker.com | sudo sh
+curl -fsSLO https://raw.githubusercontent.com/fdtec/supabackups-action/v1/restaurar-local.sh
+bash restaurar-local.sh <data-hora>.tar.gz.age supabackups-chave.txt --imagem <tag>
+```
+
+- `--imagem`: a tag da imagem `supabase/postgres` do projeto (ex.: `17.6.1.155`), em Project
+  Settings > Infrastructure > Service versions, campo Postgres version.
+- O script descriptografa numa pasta temporária, confere os checksums, sobe um container
+  `supabase/postgres` só em `127.0.0.1` (porta 54329, troque com `PORTA_LOCAL`), atualiza os
+  schemas `auth` e `storage`, roda o comando padrão e mostra `OK` ou `DIVERGÊNCIA` por tabela.
+- No fim, apaga os arquivos descriptografados e o container (`--manter` deixa o container de pé).
+- A chave privada fica só no seu computador: o script não envia nada a lugar nenhum.
+
 ## Versões
 
 A tag `v1` aponta para a última versão estável. Para fixar uma versão exata, use o hash do commit
