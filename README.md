@@ -10,7 +10,13 @@ minutos, e faz o backup lógico dos seus projetos Supabase.
 2. Para cada projeto, lê a connection string do secret `SUPABACKUPS_DB_<REF>` do seu repositório.
 3. Faz o dump com a Supabase CLI e o `pg_dump` (roles, schema e dados), conta as linhas de cada
    tabela (`manifest.json`), compacta e criptografa com a **sua** chave pública `age`.
-4. Envia o arquivo criptografado pelo link assinado que o painel entrega e avisa o painel.
+4. Converte cada tabela com linhas em Parquet, a partir do próprio `data.sql` (mesmo momento do
+   dump, sem ler o banco de novo), com o DuckDB. Cada arquivo é criptografado separadamente com a
+   mesma chave, para o Explorador de backup do painel abrir só a tabela pedida, no seu navegador.
+   Tipos sem equivalente em Parquet (`interval`, arrays, geometria, `numeric` sem precisão...)
+   saem como texto, marcados no manifesto. Se uma tabela não puder ser convertida, ela fica só no
+   dump SQL, que continua sendo o arquivo de restauração.
+5. Envia os arquivos criptografados pelos links assinados que o painel entrega e avisa o painel.
 
 No teste de conexão, ela roda só duas consultas fixas de leitura (papel do usuário e tabelas com
 permissão de escrita) e manda o resultado ao painel.
@@ -18,8 +24,8 @@ permissão de escrita) e manda o resultado ao painel.
 ## O que nunca sai do seu GitHub
 
 - A connection string e a senha do banco: ficam nos secrets do seu repositório e são mascaradas no log.
-- O conteúdo do banco: o painel recebe só o arquivo já criptografado, que só a sua chave privada abre,
-  e as contagens de linhas.
+- O conteúdo do banco: o painel recebe só os arquivos já criptografados, que só a sua chave privada
+  abre, e o manifesto: nomes de tabelas e colunas, tipos, contagens de linhas e tamanhos.
 
 ## Uso
 

@@ -53,6 +53,19 @@ runs:
         sudo apt-get install -y -qq "postgresql-client-${PG_VERSAO}" age
         echo "/usr/lib/postgresql/${PG_VERSAO}/bin" >> "$GITHUB_PATH"
 
+    # DuckDB CLI, que gera os Parquet das tabelas (Explorador de backup), com o checksum conferido.
+    - name: Instalar DuckDB
+      shell: bash
+      run: |
+        versao="v2.0.1"
+        soma="b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca"
+        pasta="$RUNNER_TEMP/duckdb"
+        mkdir -p "$pasta" && cd "$pasta"
+        curl -fsSLo duckdb.tar.gz "https://github.com/duckdb/duckdb/releases/download/${versao}/duckdb-cli-linux-amd64.tar.gz"
+        echo "${soma}  duckdb.tar.gz" | sha256sum -c --quiet
+        tar -xzf duckdb.tar.gz duckdb && rm duckdb.tar.gz
+        echo "$pasta" >> "$GITHUB_PATH"
+
     - name: Backup
       shell: bash
       env:

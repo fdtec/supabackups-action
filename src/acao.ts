@@ -6,10 +6,11 @@
  *
  * Pergunta ao painel (supabackups-worker-jobs, com o token da organização) o que fazer. Para cada
  * projeto, lê a connection string do secret do repositório indicado pelo painel e:
- *   - backup: supabase db dump (roles, schema e dados com COPY), manifest.json com a contagem de
- *     linhas, .tar.gz criptografado com a chave pública age da organização, envio pelo link
- *     assinado que o painel entregou e resultado ao painel, que confere o arquivo e cuida da
- *     retenção;
+ *   - backup: supabase db dump (roles, schema e dados com COPY), cada tabela com linhas também em
+ *     Parquet (gerado do próprio data.sql, criptografado arquivo a arquivo e enviado pelos links
+ *     do worker-envios), manifest.json com colunas, tipos, contagens e arquivos, .tar.gz
+ *     criptografado com a chave pública age da organização, envio pelo link assinado que o painel
+ *     entregou e resultado ao painel, que confere os arquivos e cuida da retenção;
  *   - teste_conexao: duas consultas fixas de leitura (papel do usuário e tabelas com escrita),
  *     cujo resultado o painel avalia.
  *
@@ -28,6 +29,8 @@ import {
   ConexaoInvalida,
   ContadorCopy,
   FiltroCopyVazio,
+  separarIdentificador,
+  type TabelaContada,
   lerConexao,
   lerLinhasPsql,
   lerSegredos,
@@ -36,6 +39,19 @@ import {
   SEPARADOR_PSQL,
   versaoDoDump,
 } from "./regras.ts";
+import {
+  agruparCatalogo,
+  chaveTabela,
+  type ColunaCatalogo,
+  type ColunaParquet,
+  COLUNAS_CATALOGO,
+  CONSULTA_CATALOGO,
+  lerCabecalhoCopy,
+  linhaCopyParaJson,
+  literal,
+  planoParquet,
+  tipoParquet,
+} from "./parquet.ts";
 
 const CA_SUPABASE = new URL("../supabase-ca-2021.crt", import.meta.url).pathname;
 const SECRET_TOKEN = "SUPABACKUPS_WORKER_TOKEN";
@@ -213,6 +229,254 @@ async function enviar(arquivo: string, url: string): Promise<void> {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Tabelas em Parquet (Explorador de backup)
+// ---------------------------------------------------------------------------
+
+interface ArquivoTabela {
+  /** Caminho no armazenamento, escolhido pelo painel (worker-envios). */
+  caminho: string;
+  /** Tamanho do arquivo criptografado (.parquet.age). */
+  bytes: number;
+  sha256: string;
+}
+
+interface TabelaNoManifesto extends TabelaContada {
+  colunas: ColunaParquet[];
+  /** null: tabela vazia (não gera arquivo) ou exportação que falhou (com erro). */
+  arquivo: ArquivoTabela | null;
+  erro?: string;
+}
+
+interface Bloco {
+  schema: string;
+  tabela: string;
+  colunas: string[];
+  linhas: number;
+  ndjson: string;
+  /** O cabeçalho ou alguma linha do bloco não pôde ser lida. */
+  invalido: boolean;
+}
+
+/** Linhas do arquivo, separadas só por \n. */
+async function* linhasDe(caminho: string): AsyncGenerator<string> {
+  const decodificador = new TextDecoder();
+  let resto = "";
+  for await (const pedaco of createReadStream(caminho)) {
+    resto += decodificador.decode(pedaco as Uint8Array, { stream: true });
+    const linhas = resto.split("\n");
+    resto = linhas.pop() ?? "";
+    yield* linhas;
+  }
+  resto += decodificador.decode();
+  if (resto) yield resto;
+}
+
+/** Cada bloco COPY do data.sql (já sem os vazios) vira um NDJSON com os campos em texto. */
+async function separarBlocos(dataSql: string, pasta: string): Promise<Bloco[]> {
+  const blocos: Bloco[] = [];
+  let atual: { bloco: Bloco; saida: ReturnType<ReturnType<typeof Bun.file>["writer"]> } | null =
+    null;
+  for await (const linha of linhasDe(dataSql)) {
+    if (atual) {
+      if (linha === "\\.") {
+        await atual.saida.end();
+        blocos.push(atual.bloco);
+        atual = null;
+        continue;
+      }
+      atual.bloco.linhas++;
+      if (!atual.bloco.invalido) {
+        try {
+          atual.saida.write(`${linhaCopyParaJson(linha, atual.bloco.colunas.length)}\n`);
+        } catch {
+          atual.bloco.invalido = true;
+        }
+      }
+      continue;
+    }
+    if (linha.startsWith("COPY ") && linha.endsWith(" FROM stdin;")) {
+      const cabecalho = lerCabecalhoCopy(linha);
+      const separado = separarIdentificador(linha.slice(5).split(" ")[0] ?? "");
+      const ndjson = join(pasta, `${blocos.length}.ndjson`);
+      atual = {
+        bloco: {
+          schema: cabecalho?.schema ?? separado.schema,
+          tabela: cabecalho?.tabela ?? separado.tabela,
+          colunas: cabecalho?.colunas ?? [],
+          linhas: 0,
+          ndjson,
+          invalido: !cabecalho || cabecalho.colunas.length === 0,
+        },
+        saida: Bun.file(ndjson).writer(),
+      };
+    }
+  }
+  if (atual) {
+    await atual.saida.end();
+    atual.bloco.invalido = true;
+    blocos.push(atual.bloco);
+  }
+  return blocos;
+}
+
+/**
+ * Roda o DuckDB só com o SQL gerado aqui. Em erro, a mensagem do DuckDB pode citar valores das
+ * tabelas: ela é descartada, e só o código de saída importa.
+ */
+async function duckdb(pasta: string, sql: string): Promise<string> {
+  const preparo = `SET temp_directory = ${literal(join(pasta, "duckdb.tmp"))}; SET preserve_insertion_order = false;`;
+  const processo = Bun.spawn(["duckdb", "-batch", "-noheader", "-list", "-c", `${preparo} ${sql}`], {
+    stdout: "pipe",
+    stderr: "ignore",
+  });
+  const [saida, codigo] = await Promise.all([
+    new Response(processo.stdout).text(),
+    processo.exited,
+  ]);
+  if (codigo !== 0) throw new Error("duckdb falhou");
+  return saida;
+}
+
+const FALHA_PARQUET = "Não foi possível exportar esta tabela em Parquet; ela está só no dump SQL.";
+
+/** Converte um bloco para Parquet (tipado; se falhar, tudo em texto) e criptografa com age. */
+async function converterBloco(
+  bloco: Bloco,
+  catalogo: Map<string, ColunaCatalogo> | undefined,
+  pasta: string,
+  chaveAge: string,
+): Promise<{ colunas: ColunaParquet[]; cifrado: string | null; erro?: string }> {
+  const parquet = bloco.ndjson.replace(/\.ndjson$/, ".parquet");
+  const cifrado = `${parquet}.age`;
+  let plano = planoParquet(bloco.colunas, catalogo, bloco.ndjson, parquet);
+  try {
+    if (bloco.invalido) return { colunas: plano.colunas, cifrado: null, erro: FALHA_PARQUET };
+    try {
+      await duckdb(pasta, plano.sql);
+    } catch {
+      await rm(parquet, { force: true });
+      plano = planoParquet(bloco.colunas, catalogo, bloco.ndjson, parquet, true);
+      await duckdb(pasta, plano.sql);
+    }
+    const contagem = Number(
+      (await duckdb(pasta, `SELECT count(*) FROM read_parquet(${literal(parquet)});`)).trim(),
+    );
+    if (contagem !== bloco.linhas) {
+      return { colunas: plano.colunas, cifrado: null, erro: FALHA_PARQUET };
+    }
+    await rodar(["age", "-r", chaveAge, "-o", cifrado, parquet]);
+    return { colunas: plano.colunas, cifrado };
+  } catch {
+    await rm(cifrado, { force: true });
+    return { colunas: plano.colunas, cifrado: null, erro: FALHA_PARQUET };
+  } finally {
+    // O Parquet e o NDJSON em texto não ficam no disco.
+    await Promise.all([rm(parquet, { force: true }), rm(bloco.ndjson, { force: true })]);
+  }
+}
+
+/** Roda `tarefa` para cada item, com no máximo `limite` ao mesmo tempo. */
+async function emParalelo<T>(itens: T[], limite: number, tarefa: (item: T) => Promise<void>) {
+  let proximo = 0;
+  const trabalhador = async () => {
+    while (proximo < itens.length) {
+      const item = itens[proximo++] as T;
+      await tarefa(item);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limite, itens.length) }, trabalhador));
+}
+
+interface Envio {
+  schema: string;
+  tabela: string;
+  caminho: string;
+  url: string;
+}
+
+/**
+ * Exporta cada tabela com linhas em Parquet, criptografa arquivo a arquivo e envia pelos links
+ * que o painel entrega (worker-envios). Nada aqui derruba o backup: o dump SQL é o arquivo de
+ * restauração, e a tabela que falhar fica no manifesto com o erro e sem arquivo.
+ */
+async function exportarTabelas(
+  token: string,
+  job: Job & { envio: NonNullable<Job["envio"]> },
+  conexao: Conexao,
+  dataSql: string,
+  pasta: string,
+  chaveAge: string,
+  contadas: TabelaContada[],
+): Promise<TabelaNoManifesto[]> {
+  let catalogo = new Map<string, Map<string, ColunaCatalogo>>();
+  try {
+    catalogo = agruparCatalogo(await psql(conexao, CONSULTA_CATALOGO, COLUNAS_CATALOGO));
+  } catch (erro) {
+    console.log(`  catálogo indisponível, as tabelas saem só como texto: ${erroLimpo(erro)}`);
+  }
+  const pastaTabelas = join(pasta, "tabelas");
+  await mkdir(pastaTabelas, { recursive: true });
+
+  const resultado = new Map<string, TabelaNoManifesto>();
+  for (const t of contadas) {
+    const colunasDoCatalogo = catalogo.get(chaveTabela(t.schema, t.tabela));
+    const colunas = [...(colunasDoCatalogo?.keys() ?? [])].map(
+      (nome, i) => tipoParquet(nome, colunasDoCatalogo?.get(nome), `c${i}`).coluna,
+    );
+    resultado.set(chaveTabela(t.schema, t.tabela), { ...t, colunas, arquivo: null });
+  }
+
+  let blocos: Bloco[] = [];
+  try {
+    blocos = await separarBlocos(dataSql, pastaTabelas);
+  } catch (erro) {
+    console.log(`  não foi possível separar as tabelas: ${erroLimpo(erro)}`);
+  }
+  const prontos: { chave: string; cifrado: string }[] = [];
+  for (const bloco of blocos) {
+    const chave = chaveTabela(bloco.schema, bloco.tabela);
+    const convertido = await converterBloco(bloco, catalogo.get(chave), pasta, chaveAge);
+    const tabela = resultado.get(chave);
+    if (!tabela) continue;
+    tabela.colunas = convertido.colunas;
+    if (convertido.erro) tabela.erro = convertido.erro;
+    if (convertido.cifrado) prontos.push({ chave, cifrado: convertido.cifrado });
+  }
+
+  const envios = new Map<string, Envio>();
+  for (let i = 0; i < prontos.length; i += 500) {
+    const lote = prontos.slice(i, i + 500).map((p) => resultado.get(p.chave) as TabelaNoManifesto);
+    const resposta = await painel<{ envios: Envio[] }>(token, "worker-envios", {
+      execucaoId: job.execucaoId,
+      caminho: job.envio.caminho,
+      tabelas: lote.map((t) => ({ schema: t.schema, tabela: t.tabela })),
+    });
+    for (const envio of resposta.envios) {
+      mascarar(envio.url);
+      envios.set(chaveTabela(envio.schema, envio.tabela), envio);
+    }
+  }
+
+  await emParalelo(prontos, 4, async ({ chave, cifrado }) => {
+    const tabela = resultado.get(chave) as TabelaNoManifesto;
+    const envio = envios.get(chave);
+    try {
+      if (!envio) throw new Error("sem link de envio");
+      const bytes = (await stat(cifrado)).size;
+      const hash = await sha256(cifrado);
+      await enviar(cifrado, envio.url);
+      tabela.arquivo = { caminho: envio.caminho, bytes, sha256: hash };
+    } catch {
+      tabela.erro = "O arquivo Parquet desta tabela não foi enviado; ela está só no dump SQL.";
+    } finally {
+      await rm(cifrado, { force: true });
+    }
+  });
+  await rm(pastaTabelas, { recursive: true, force: true });
+  return [...resultado.values()];
+}
+
 async function backup(token: string, job: Job, conexao: Conexao, chaveAge: string) {
   if (!job.envio) throw new Error("O painel não mandou o link de envio deste backup.");
   mascarar(job.envio.url);
@@ -234,6 +498,19 @@ async function backup(token: string, job: Job, conexao: Conexao, chaveAge: strin
     // Conta antes de filtrar: as tabelas vazias continuam no manifesto, com 0 linhas.
     const tabelas = await contarLinhas(arquivos.data);
     const copyVaziosOmitidos = await tirarCopyVazios(arquivos.data);
+    const envio = job.envio;
+    const tabelasExportadas = await exportarTabelas(
+      token,
+      { ...job, envio },
+      conexao,
+      arquivos.data,
+      pasta,
+      chaveAge,
+      tabelas,
+    );
+    const comArquivo = tabelasExportadas.filter((t) => t.arquivo);
+    const tamanhoTabelasBytes = comArquivo.reduce((soma, t) => soma + (t.arquivo?.bytes ?? 0), 0);
+    const falhasParquet = tabelasExportadas.filter((t) => t.erro).length;
     const cabecalho = (await readFile(arquivos.schema, "utf8")).slice(0, 4000);
     const versaoCli = (await rodar(["supabase", "--version"])).trim();
     const versaoPgDump = (await rodar(["pg_dump", "--version"])).trim();
@@ -243,7 +520,7 @@ async function backup(token: string, job: Job, conexao: Conexao, chaveAge: strin
       resumoArquivos[nome] = { bytes: (await stat(caminho)).size, sha256: await sha256(caminho) };
     }
     const manifesto = {
-      formato: 1,
+      formato: 2,
       projeto: { ref: job.ref, nome: job.nome },
       criadoEm: inicio.toISOString(),
       versaoPostgres: versaoDoDump(cabecalho),
@@ -254,7 +531,8 @@ async function backup(token: string, job: Job, conexao: Conexao, chaveAge: strin
       totalLinhas: tabelas.reduce((soma, t) => soma + t.linhas, 0),
       copyVaziosOmitidos,
       arquivos: resumoArquivos,
-      tabelas,
+      tamanhoTabelasBytes,
+      tabelas: tabelasExportadas,
     };
     await writeFile(arquivos.manifesto, JSON.stringify(manifesto, null, 2));
 
@@ -296,12 +574,20 @@ async function backup(token: string, job: Job, conexao: Conexao, chaveAge: strin
           versaoCli,
           qtdTabelas: manifesto.qtdTabelas,
           totalLinhas: manifesto.totalLinhas,
-          manifesto: { tabelas, arquivos: resumoArquivos },
+          tamanhoTabelasBytes,
+          manifesto: {
+            formato: manifesto.formato,
+            tabelas: tabelasExportadas,
+            arquivos: resumoArquivos,
+            copyVaziosOmitidos,
+          },
         },
       },
     );
     console.log(
-      `✓ ${job.nome} (${job.ref}): ${tamanho} bytes, ${manifesto.qtdTabelas} tabelas, classe ${resultado.classe}` +
+      `✓ ${job.nome} (${job.ref}): ${tamanho} bytes, ${manifesto.qtdTabelas} tabelas, ` +
+        `${comArquivo.length} em Parquet (${tamanhoTabelasBytes} bytes` +
+        `${falhasParquet > 0 ? `, ${falhasParquet} só no dump SQL` : ""}), classe ${resultado.classe}` +
         (resultado.apagados > 0 ? `, ${resultado.apagados} backup(s) antigo(s) apagado(s)` : ""),
     );
   } finally {
@@ -423,7 +709,12 @@ async function encerrar(): Promise<void> {
   console.log(`${ids.length} execução(ões) encerrada(s) como falha.`);
 }
 
-(process.argv.includes("--encerrar") ? encerrar() : executar()).catch((erro: unknown) => {
-  console.log(`Erro: ${erroLimpo(erro)}`);
-  process.exitCode = 1;
-});
+// Só roda como script (bun src/acao.ts); importada, expõe as partes testáveis.
+if (import.meta.main) {
+  (process.argv.includes("--encerrar") ? encerrar() : executar()).catch((erro: unknown) => {
+    console.log(`Erro: ${erroLimpo(erro)}`);
+    process.exitCode = 1;
+  });
+}
+
+export { converterBloco, separarBlocos };
