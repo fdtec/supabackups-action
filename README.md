@@ -19,7 +19,9 @@ minutos, e faz o backup lógico dos seus projetos Supabase.
 5. Envia os arquivos criptografados pelos links assinados que o painel entrega e avisa o painel.
 
 No teste de conexão, ela roda só duas consultas fixas de leitura (papel do usuário e tabelas com
-permissão de escrita) e manda o resultado ao painel.
+permissão de escrita) e manda o resultado ao painel. Antes de cada backup, ela repete as duas consultas: se a conexão
+deixou de ser somente leitura (por exemplo, trocada pelo usuário `postgres`), o painel reprova e o
+backup não é feito até um novo teste aprovado.
 
 ## O que nunca sai do seu GitHub
 

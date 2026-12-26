@@ -6,7 +6,9 @@
  *
  * Pergunta ao painel (supabackups-worker-jobs, com o token da organização) o que fazer. Para cada
  * projeto, lê a connection string do secret do repositório indicado pelo painel e:
- *   - backup: supabase db dump (roles, schema e dados com COPY), cada tabela com linhas também em
+ *   - backup: antes do dump, as mesmas duas consultas do teste de conexão, avaliadas pelo painel
+ *     (se a conexão deixou de ser somente leitura, o backup não é feito); depois, supabase db dump
+ *     (roles, schema e dados com COPY), cada tabela com linhas também em
  *     Parquet (gerado do próprio data.sql, criptografado arquivo a arquivo e enviado pelos links
  *     do worker-envios), manifest.json com colunas, tipos, contagens e arquivos, .tar.gz
  *     criptografado com a chave pública age da organização, envio pelo link assinado que o painel
@@ -489,8 +491,31 @@ async function exportarTabelas(
   return [...resultado.values()];
 }
 
+/** O painel reprovou a conferência e já registrou a falha: a action só pula o dump. */
+class ConferenciaReprovada extends Error {}
+
+/**
+ * Repete antes do dump as duas consultas fixas do teste de conexão (PRD, Usuário de leitura,
+ * Conferência). O painel avalia os critérios; reprovado, ele marca a falha e o projeto volta a
+ * precisar de um teste aprovado.
+ */
+async function conferirAntesDoDump(token: string, job: Job, conexao: Conexao): Promise<void> {
+  const papel = await psql(conexao, CONSULTA_PAPEL, COLUNAS_PAPEL);
+  const escrita = await psql(conexao, CONSULTA_ESCRITA, ["tabela"]);
+  const resposta = await painel<{ ok: boolean; erro?: string }>(token, "worker-resultado", {
+    tipo: "conferencia",
+    execucaoId: job.execucaoId,
+    papel: papel[0] ?? null,
+    escrita,
+  });
+  if (!resposta.ok) {
+    throw new ConferenciaReprovada(resposta.erro ?? "A conexão não passou na conferência.");
+  }
+}
+
 async function backup(token: string, job: Job, conexao: Conexao, chaveAge: string) {
   if (!job.envio) throw new Error("O painel não mandou o link de envio deste backup.");
+  await conferirAntesDoDump(token, job, conexao);
   mascarar(job.envio.url);
   const inicio = new Date();
   const pasta = join(TEMP, `supabackups-${job.execucaoId}`);
@@ -700,6 +725,12 @@ async function executar(): Promise<void> {
       falhas++;
       const mensagem = erro instanceof ConexaoInvalida ? erro.message : erroLimpo(erro);
       console.log(`✗ ${job.nome} (${job.ref}): ${mensagem}`);
+      // A conferência reprovada já foi registrada pelo painel.
+      if (erro instanceof ConferenciaReprovada) {
+        abertas.splice(abertas.indexOf(job.execucaoId), 1);
+        await guardarAbertas(abertas);
+        continue;
+      }
       await painel(token, "worker-resultado", {
         tipo: "falha",
         execucaoId: job.execucaoId,
