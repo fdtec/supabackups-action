@@ -4,6 +4,8 @@ import { readFileSync } from "node:fs";
 
 import {
   ajustarScript,
+  avaliarRestauracao,
+  imagemParaVersao,
   ConexaoInvalida,
   ContadorCopy,
   FiltroCopyVazio,
@@ -214,5 +216,65 @@ describe("FiltroCopyVazio", () => {
     expect(filtrar(['COPY "public"."t" FROM stdin;']).saida).toEqual([
       'COPY "public"."t" FROM stdin;',
     ]);
+  });
+});
+
+describe("teste de restauração", () => {
+  it("escolhe a imagem pela versão principal e pula as que não conhece", () => {
+    expect(imagemParaVersao("17.6")).toBe("17.6.1.155");
+    expect(imagemParaVersao("15.8")).toBeNull();
+    expect(imagemParaVersao(null)).toBeNull();
+  });
+
+  it("compara as linhas restauradas com as do manifesto", () => {
+    const tabelas = [
+      { schema: "public", tabela: "a", linhas: 3 },
+      { schema: "public", tabela: "b", linhas: 0 },
+      { schema: "auth", tabela: "users", linhas: 2 },
+    ];
+    const ok = avaliarRestauracao(
+      tabelas,
+      new Map([
+        ["public.a", 3],
+        ["public.b", 0],
+        ["auth.users", 2],
+      ]),
+      "17.6.1.155",
+      61_400,
+    );
+    expect(ok).toEqual({
+      situacao: "ok",
+      imagem: "17.6.1.155",
+      tabelas: 3,
+      divergencias: [],
+      erro: null,
+      duracaoS: 61,
+    });
+    const diverge = avaliarRestauracao(
+      tabelas,
+      new Map<string, number | null>([
+        ["public.a", 2],
+        ["public.b", 0],
+        ["auth.users", null],
+      ]),
+      "17.6.1.155",
+      1000,
+    );
+    expect(diverge.situacao).toBe("divergencia");
+    expect(diverge.divergencias).toEqual([
+      { tabela: "public.a", esperado: 3, restaurado: 2 },
+      { tabela: "auth.users", esperado: 2, restaurado: null },
+    ]);
+  });
+
+  it("guarda no máximo 20 divergências e avisa quantas havia", () => {
+    const tabelas = Array.from({ length: 25 }, (_, i) => ({
+      schema: "public",
+      tabela: `t${i}`,
+      linhas: 1,
+    }));
+    const r = avaliarRestauracao(tabelas, new Map(), "17.6.1.155", 0);
+    expect(r.divergencias).toHaveLength(20);
+    expect(r.erro).toContain("25 tabelas");
   });
 });

@@ -269,3 +269,61 @@ export function limparErro(mensagem: string, segredos: string[], limite = 500): 
   texto = texto.replace(/\s+/g, " ").trim();
   return texto.length > limite ? `${texto.slice(0, limite - 1)}…` : texto;
 }
+
+// ---------------------------------------------------------------------------
+// Teste automático de restauração (src/restauracao.ts)
+// ---------------------------------------------------------------------------
+
+/**
+ * Imagem supabase/postgres usada no teste, pela versão principal do banco. Só versões já
+ * conferidas com um restore completo entram aqui; as outras ficam "pulado".
+ */
+export const IMAGENS_DE_TESTE: Record<string, string> = {
+  "17": "17.6.1.155",
+};
+
+export function imagemParaVersao(versao: string | null): string | null {
+  const principal = /^(\d+)/.exec(versao ?? "")?.[1];
+  return principal ? (IMAGENS_DE_TESTE[principal] ?? null) : null;
+}
+
+export type SituacaoDoTeste = "ok" | "divergencia" | "falha" | "pulado";
+
+export interface Validacao {
+  situacao: SituacaoDoTeste;
+  imagem: string | null;
+  tabelas: number;
+  /** Até 20, com o nome da tabela e as duas contagens (null: a tabela não abriu). */
+  divergencias: { tabela: string; esperado: number; restaurado: number | null }[];
+  erro: string | null;
+  duracaoS: number;
+}
+
+const MAXIMO_DIVERGENCIAS = 20;
+
+/** Compara as linhas restauradas com as do manifesto. */
+export function avaliarRestauracao(
+  tabelas: TabelaContada[],
+  restauradas: Map<string, number | null>,
+  imagem: string,
+  duracaoMs: number,
+): Validacao {
+  const divergencias = tabelas
+    .map((t) => {
+      const nome = `${t.schema}.${t.tabela}`;
+      const obtido = restauradas.get(nome);
+      return { tabela: nome, esperado: t.linhas, restaurado: obtido === undefined ? null : obtido };
+    })
+    .filter((d) => d.restaurado !== d.esperado);
+  return {
+    situacao: divergencias.length === 0 ? "ok" : "divergencia",
+    imagem,
+    tabelas: tabelas.length,
+    divergencias: divergencias.slice(0, MAXIMO_DIVERGENCIAS),
+    erro:
+      divergencias.length > MAXIMO_DIVERGENCIAS
+        ? `${divergencias.length} tabelas com divergência; as primeiras ${MAXIMO_DIVERGENCIAS} estão na lista.`
+        : null,
+    duracaoS: Math.round(duracaoMs / 1000),
+  };
+}

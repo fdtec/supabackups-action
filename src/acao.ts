@@ -12,7 +12,10 @@
  *     Parquet (gerado do próprio data.sql, criptografado arquivo a arquivo e enviado pelos links
  *     do worker-envios), manifest.json com colunas, tipos, contagens e arquivos, .tar.gz
  *     criptografado com a chave pública age da organização, envio pelo link assinado que o painel
- *     entregou e resultado ao painel, que confere os arquivos e cuida da retenção;
+ *     entregou e resultado ao painel, que confere os arquivos e cuida da retenção; quando o
+ *     painel pede (testarRestauracao, uma vez por semana), restaura os .sql ainda em texto num
+ *     contêiner supabase/postgres descartável e compara as linhas com o manifesto
+ *     (src/restauracao.ts), antes de apagá-los;
  *   - teste_conexao: duas consultas fixas de leitura (papel do usuário e tabelas com escrita),
  *     cujo resultado o painel avalia.
  *
@@ -57,6 +60,7 @@ import {
   planoParquet,
   tipoParquet,
 } from "./parquet.ts";
+import { testarRestauracao } from "./restauracao.ts";
 
 const CA_SUPABASE = new URL("../supabase-ca-2021.crt", import.meta.url).pathname;
 const SECRET_TOKEN = "SUPABACKUPS_WORKER_TOKEN";
@@ -72,6 +76,8 @@ interface Job {
   secret: string;
   /** Só no backup: link assinado de envio (PUT) e o caminho do arquivo no armazenamento. */
   envio?: { url: string; caminho: string };
+  /** O painel pede o teste automático de restauração neste backup (src/restauracao.ts). */
+  testarRestauracao?: boolean;
 }
 
 interface RespostaJobs {
@@ -586,15 +592,40 @@ async function backup(token: string, job: Job, conexao: Conexao, chaveAge: strin
       "data.sql",
       "manifest.json",
     ]);
-    // Os .sql em texto não ficam no disco além do necessário.
-    await Promise.all(
-      [arquivos.roles, arquivos.schema, arquivos.data].map((f) => rm(f, { force: true })),
-    );
     await rodar(["age", "-r", chaveAge, "-o", cifrado, pacote]);
     await rm(pacote, { force: true });
     const tamanho = (await stat(cifrado)).size;
     const hash = await sha256(cifrado);
     await enviar(cifrado, job.envio.url);
+
+    // Teste de restauração com os .sql ainda em texto, depois do envio (o backup já vale mesmo
+    // se o teste falhar). Sem o pedido do painel, não roda.
+    const validacao = job.testarRestauracao
+      ? await testarRestauracao(
+          rodar,
+          pasta,
+          tabelas,
+          manifesto.versaoPostgres,
+          (mensagem) => limparErro(mensagem, segredosConhecidos),
+          mascarar,
+        )
+      : null;
+    if (validacao) {
+      console.log(
+        `  teste de restauração: ${validacao.situacao}` +
+          (validacao.imagem
+            ? ` (supabase/postgres:${validacao.imagem}, ${validacao.duracaoS} s)`
+            : "") +
+          (validacao.divergencias.length > 0
+            ? `, ${validacao.divergencias.length} tabela(s) com divergência`
+            : "") +
+          (validacao.erro ? `: ${validacao.erro}` : ""),
+      );
+    }
+    // Os .sql em texto não ficam no disco além do necessário.
+    await Promise.all(
+      [arquivos.roles, arquivos.schema, arquivos.data].map((f) => rm(f, { force: true })),
+    );
 
     const resultado = await painel<{ classe: string; apagados: number }>(
       token,
@@ -618,6 +649,7 @@ async function backup(token: string, job: Job, conexao: Conexao, chaveAge: strin
             arquivos: resumoArquivos,
             copyVaziosOmitidos,
           },
+          ...(validacao ? { validacao } : {}),
         },
       },
     );

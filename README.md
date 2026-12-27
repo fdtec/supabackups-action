@@ -17,6 +17,12 @@ minutos, e faz o backup lógico dos seus projetos Supabase.
    saem como texto, marcados no manifesto. Se uma tabela não puder ser convertida, ela fica só no
    dump SQL, que continua sendo o arquivo de restauração.
 5. Envia os arquivos criptografados pelos links assinados que o painel entrega e avisa o painel.
+6. Uma vez por semana em cada projeto (nos planos com teste de restauração), restaura os arquivos
+   SQL num banco Supabase descartável (contêiner `supabase/postgres` no próprio runner, ouvindo só
+   em `127.0.0.1`), com o mesmo comando da restauração, e compara as linhas de cada tabela com o
+   manifesto. O teste usa os arquivos antes da criptografia, então não precisa da chave privada;
+   o painel recebe só o resultado (situação, tabelas e diferenças de contagem). O contêiner é
+   apagado no fim, e uma versão do Postgres sem imagem de teste fica como "pulado".
 
 No teste de conexão, ela roda só duas consultas fixas de leitura (papel do usuário e tabelas com
 permissão de escrita) e manda o resultado ao painel. Antes de cada backup, ela repete as duas consultas: se a conexão
