@@ -22,7 +22,10 @@
  *     cujo resultado o painel avalia;
  *   - restauracao: baixa o pacote pelo link assinado, abre com a chave privada do secret
  *     temporário, restaura no projeto de destino com o comando padrão e compara as linhas com
- *     o manifesto (src/restaurar.ts); o painel apaga os secrets temporários no fim.
+ *     o manifesto (src/restaurar.ts); o painel apaga os secrets temporários no fim;
+ *   - migracao: dump da origem na hora (como no backup, com o usuário de leitura), aplicado no
+ *     projeto de destino com o mesmo comando padrão e conferido pelas linhas de cada tabela,
+ *     sem criptografar nem enviar nada ao armazenamento.
  *
  * A connection string, a senha e o conteúdo do banco nunca saem do runner: o painel recebe só o
  * arquivo criptografado (que ele não abre), contagens e mensagens de erro já sem segredos.
@@ -66,7 +69,12 @@ import {
   tipoParquet,
 } from "./parquet.ts";
 import { testarRestauracao } from "./restauracao.ts";
-import { type PedidoDeRestauracao, restaurarNoDestino } from "./restaurar.ts";
+import {
+  aplicarNoDestino,
+  conexaoDoDestino,
+  type PedidoDeRestauracao,
+  restaurarNoDestino,
+} from "./restaurar.ts";
 import {
   copiarStorage,
   lerSegredoStorage,
@@ -84,7 +92,7 @@ interface Job {
   projetoId: string;
   nome: string;
   ref: string;
-  tipo: "backup" | "teste_conexao" | "restauracao";
+  tipo: "backup" | "teste_conexao" | "restauracao" | "migracao";
   /**
    * Nome do secret com a connection string (ex.: SUPABACKUPS_DB_<REF>); na restauração, o do
    * secret temporário com a connection string do destino.
@@ -98,6 +106,8 @@ interface Job {
   storage?: { secret: string };
   /** Só na restauração pelo GitHub (src/restaurar.ts). */
   restauracao?: PedidoDeRestauracao;
+  /** Só na migração entre projetos: secret temporário e ref do destino. */
+  migracao?: { secretDestino: string; destinoRef: string };
 }
 
 /** Chaves do Storage do job, já mascaradas; o erro vai para o resumo, sem derrubar o backup. */
@@ -843,6 +853,62 @@ async function restaurar(token: string, segredos: Record<string, string>, job: J
   if (!resposta.ok) process.exitCode = 1;
 }
 
+/**
+ * Migração entre projetos: dump da origem e comando padrão no destino, na mesma execução. Os
+ * .sql ficam só na pasta temporária do runner, apagada no fim.
+ */
+async function migrar(
+  token: string,
+  segredos: Record<string, string>,
+  job: Job,
+  origem: Conexao,
+) {
+  if (!job.migracao) throw new Error("O painel não mandou os dados da migração.");
+  const destino = conexaoDoDestino(
+    segredos,
+    job.migracao.secretDestino,
+    job.migracao.destinoRef,
+    mascarar,
+  );
+  console.log(`Migrando ${job.nome} (${job.ref}) para ${job.migracao.destinoRef}`);
+  const inicio = Date.now();
+  const pasta = join(TEMP, `supabackups-migrar-${job.execucaoId}`);
+  await rm(pasta, { recursive: true, force: true });
+  await mkdir(pasta, { recursive: true, mode: 0o700 });
+  try {
+    const data = join(pasta, "data.sql");
+    await despejar(origem, pasta, ["--role-only"], join(pasta, "roles.sql"));
+    await despejar(origem, pasta, ["--keep-comments"], join(pasta, "schema.sql"));
+    await despejar(origem, pasta, ["--data-only", "--use-copy"], data);
+    const tabelas = await contarLinhas(data);
+    const omitidos = await tirarCopyVazios(data);
+    console.log(
+      `  dump da origem: ${tabelas.length} tabelas${omitidos > 0 ? `, ${omitidos} COPY vazios omitidos` : ""}`,
+    );
+    const validacao = await aplicarNoDestino(
+      destino,
+      pasta,
+      tabelas,
+      { rodar, mascarar, ambientePostgres, tirarCopyVazios, log: (texto) => console.log(texto) },
+      inicio,
+    );
+    const resposta = await painel<{ ok: boolean }>(token, "worker-resultado", {
+      tipo: "restauracao",
+      execucaoId: job.execucaoId,
+      validacao,
+    });
+    console.log(
+      `${resposta.ok ? "✓" : "✗"} migração para ${job.migracao.destinoRef}: ` +
+        (validacao.situacao === "ok"
+          ? `${validacao.tabelas} tabelas com as mesmas linhas da origem (${validacao.duracaoS} s)`
+          : `${validacao.divergencias.length} tabela(s) com contagem diferente da origem`),
+    );
+    if (!resposta.ok) process.exitCode = 1;
+  } finally {
+    await rm(pasta, { recursive: true, force: true });
+  }
+}
+
 async function guardarAbertas(ids: string[]): Promise<void> {
   await writeFile(ARQUIVO_ABERTAS, JSON.stringify(ids));
 }
@@ -887,6 +953,8 @@ async function executar(): Promise<void> {
       mascarar(encodeURIComponent(conexao.senha));
       if (job.tipo === "teste_conexao") {
         await testarConexao(token, job, conexao, storageDoJob(segredos, job));
+      } else if (job.tipo === "migracao") {
+        await migrar(token, segredos, job, conexao);
       } else {
         if (!chavePublicaAge || !CHAVE_AGE.test(chavePublicaAge)) {
           throw new Error("A organização ainda não tem a chave pública age. Gere a chave no painel.");

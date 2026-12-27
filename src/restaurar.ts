@@ -12,6 +12,9 @@
  *
  * Nada do banco vai para o log nem para o painel: só a situação, quantas tabelas e as
  * divergências (nome e contagens). O erro do psql vai só pela primeira linha ERROR.
+ *
+ * A migração entre projetos (src/acao.ts, migrar) usa as mesmas partes: conexaoDoDestino e
+ * aplicarNoDestino, com o dump feito na hora em vez do pacote.
  */
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -27,6 +30,7 @@ import {
   segredo,
   SEPARADOR_PSQL,
   tabelasDoManifesto,
+  type TabelaContada,
   type Validacao,
 } from "./regras.ts";
 
@@ -94,6 +98,59 @@ async function psqlNoDestino(
 }
 
 /**
+ * Connection string do destino, do secret temporário: Session Pooler do ref confirmado no
+ * painel, com o usuário postgres. Já mascarada.
+ */
+export function conexaoDoDestino(
+  segredos: Record<string, string>,
+  secretDestino: string,
+  destinoRef: string,
+  mascarar: (valor: string) => void,
+): Conexao {
+  const conexao = lerConexao(
+    segredo(segredos, secretDestino, "Comece de novo pelo painel."),
+    destinoRef,
+    "postgres",
+  );
+  mascarar(conexao.url);
+  mascarar(conexao.senha);
+  mascarar(encodeURIComponent(conexao.senha));
+  return conexao;
+}
+
+/**
+ * Comando padrão no destino, com roles.sql, schema.sql e data.sql da pasta, e a contagem das
+ * linhas de cada tabela comparada com as esperadas. Usado pela restauração e pela migração.
+ */
+export async function aplicarNoDestino(
+  conexao: Conexao,
+  pasta: string,
+  tabelas: TabelaContada[],
+  ferramentas: Ferramentas,
+  inicio: number,
+): Promise<Validacao> {
+  await psqlNoDestino(
+    conexao,
+    [
+      "--single-transaction", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=terse", "-q",
+      "-f", join(pasta, "roles.sql"), "-f", join(pasta, "schema.sql"),
+      "-c", "SET session_replication_role = replica",
+      "-f", join(pasta, "data.sql"),
+    ],
+    ferramentas,
+  );
+  ferramentas.log("  comando padrão concluído no destino");
+  const script = join(pasta, "contagem.sql");
+  await writeFile(script, scriptDeContagem(tabelas));
+  const saida = await psqlNoDestino(
+    conexao,
+    ["-A", "-t", "-F", SEPARADOR_PSQL, "-v", "ON_ERROR_STOP=0", "-f", script],
+    ferramentas,
+  );
+  return avaliarRestauracao(tabelas, lerContagens(saida, tabelas), null, Date.now() - inicio);
+}
+
+/**
  * Restaura o backup no projeto de destino e confere as linhas. Lança nos erros antes da
  * conferência (secret, download, chave, comando padrão); a action registra como falha.
  */
@@ -110,14 +167,7 @@ export async function restaurarNoDestino(
     segredo(segredos, pedido.secretChave, "Comece a restauração de novo pelo painel."),
   );
   mascarar(chave);
-  const conexao = lerConexao(
-    segredo(segredos, secretDestino, "Comece a restauração de novo pelo painel."),
-    pedido.destinoRef,
-    "postgres",
-  );
-  mascarar(conexao.url);
-  mascarar(conexao.senha);
-  mascarar(encodeURIComponent(conexao.senha));
+  const conexao = conexaoDoDestino(segredos, secretDestino, pedido.destinoRef, mascarar);
 
   const inicio = Date.now();
   const pasta = join(pastaTemporaria, `supabackups-restaurar-${execucaoId}`);
@@ -150,27 +200,7 @@ export async function restaurarNoDestino(
     // Backups de antes da v1.2.0 trazem COPY vazios de tabelas que o postgres não escreve.
     const omitidos = await ferramentas.tirarCopyVazios(join(pasta, "data.sql"));
     log(`  pacote aberto: ${tabelas.length} tabelas${omitidos > 0 ? `, ${omitidos} COPY vazios omitidos` : ""}`);
-
-    await psqlNoDestino(
-      conexao,
-      [
-        "--single-transaction", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=terse", "-q",
-        "-f", join(pasta, "roles.sql"), "-f", join(pasta, "schema.sql"),
-        "-c", "SET session_replication_role = replica",
-        "-f", join(pasta, "data.sql"),
-      ],
-      ferramentas,
-    );
-    log("  comando padrão concluído no destino");
-
-    const script = join(pasta, "contagem.sql");
-    await writeFile(script, scriptDeContagem(tabelas));
-    const saida = await psqlNoDestino(
-      conexao,
-      ["-A", "-t", "-F", SEPARADOR_PSQL, "-v", "ON_ERROR_STOP=0", "-f", script],
-      ferramentas,
-    );
-    return avaliarRestauracao(tabelas, lerContagens(saida, tabelas), null, Date.now() - inicio);
+    return await aplicarNoDestino(conexao, pasta, tabelas, ferramentas, inicio);
   } finally {
     await rm(pasta, { recursive: true, force: true });
   }

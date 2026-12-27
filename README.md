@@ -37,6 +37,12 @@ minutos, e faz o backup lógico dos seus projetos Supabase.
    seu navegador e apagados pelo painel no fim. A chave vai para um arquivo só do runner,
    apagado logo depois de abrir o pacote, e a pasta com os arquivos SQL é apagada no fim. O
    painel recebe só a situação e as contagens; um erro do `psql` vai só pela primeira linha.
+9. Na migração entre projetos (mesmo recurso do plano), disparada pelo painel com o projeto de
+   destino: faz o dump da origem naquele momento, com o usuário de leitura (como no backup),
+   aplica no destino com o mesmo comando padrão e compara as linhas de cada tabela da origem com
+   as do destino. Não criptografa nem envia nada ao armazenamento, e não usa a chave privada: só a
+   connection string do destino, no secret temporário `SUPABACKUPS_RESTAURAR_<EXECUÇÃO>_DESTINO`,
+   apagado pelo painel no fim. Os arquivos SQL ficam só na pasta temporária, apagada no fim.
 
 No teste de conexão, ela roda só duas consultas fixas de leitura (papel do usuário e tabelas com
 permissão de escrita) e manda o resultado ao painel. Antes de cada backup, ela repete as duas consultas: se a conexão
@@ -68,7 +74,7 @@ painel. A action usa só o `SUPABACKUPS_WORKER_TOKEN` e os `SUPABACKUPS_DB_<REF>
 | --- | --- | --- |
 | `segredos` | obrigatório | `${{ toJSON(secrets) }}` |
 | `projeto-id` | vazio | Copiar só um projeto (vazio = rotina do dia) |
-| `execucao-id` | vazio | Preenchido pelo painel no "Fazer backup agora", no "Testar conexão" e na restauração |
+| `execucao-id` | vazio | Preenchido pelo painel no "Fazer backup agora", no "Testar conexão", na restauração e na migração |
 | `painel-url` | URL do painel | Endereço das funções do painel |
 | `postgres-versao` | `17` | Versão principal do `pg_dump` (igual ou mais nova que a dos seus projetos) |
 
