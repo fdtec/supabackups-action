@@ -16,6 +16,7 @@
  * A migração entre projetos (src/acao.ts, migrar) usa as mesmas partes: conexaoDoDestino e
  * aplicarNoDestino, com o dump feito na hora em vez do pacote.
  */
+import { createReadStream } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -32,6 +33,11 @@ import {
   tabelasDoManifesto,
   type TabelaContada,
   type Validacao,
+  colunasDoManifesto,
+  nomesNoDestino,
+  SCHEMA_RESTAURADO,
+  scriptDaEstrutura,
+  SeletorDeTabelas,
 } from "./regras.ts";
 
 export interface PedidoDeRestauracao {
@@ -41,6 +47,9 @@ export interface PedidoDeRestauracao {
   destinoRef: string;
   /** Link assinado de leitura do pacote (.tar.gz.age). */
   url: string;
+  /** Restauração por tabela: as tabelas escolhidas (schema.tabela) e o schema novo do destino. */
+  tabelas?: string[];
+  schema?: string;
 }
 
 export interface Ferramentas {
@@ -150,6 +159,96 @@ export async function aplicarNoDestino(
   return avaliarRestauracao(tabelas, lerContagens(saida, tabelas), null, Date.now() - inicio);
 }
 
+/** Lê um arquivo linha a linha (só \n) e grava o que a função devolver para cada linha. */
+async function filtrarArquivo(
+  origem: string,
+  destino: string,
+  filtro: (linha: string) => string[],
+): Promise<void> {
+  const saida = Bun.file(destino).writer();
+  const decodificador = new TextDecoder();
+  let resto = "";
+  for await (const pedaco of createReadStream(origem)) {
+    resto += decodificador.decode(pedaco as Uint8Array, { stream: true });
+    const linhas = resto.split("\n");
+    resto = linhas.pop() ?? "";
+    for (const linha of linhas) for (const l of filtro(linha)) saida.write(`${l}\n`);
+  }
+  resto += decodificador.decode();
+  if (resto) for (const l of filtro(resto)) saida.write(`${l}\n`);
+  await saida.end();
+}
+
+/**
+ * Restauração por tabela (migration 0032 do painel): só as tabelas escolhidas, com os dados do
+ * backup, num schema novo do destino, ao lado das atuais. Não aplica roles nem schema e não
+ * toca em nada que existe (o create schema falha se o schema já existir). Confere as linhas.
+ */
+async function restaurarTabelas(
+  conexao: Conexao,
+  pasta: string,
+  pedido: PedidoDeRestauracao,
+  ferramentas: Ferramentas,
+  inicio: number,
+): Promise<Validacao> {
+  const schema = pedido.schema ?? "";
+  if (!SCHEMA_RESTAURADO.test(schema)) throw new Error("O painel mandou um schema de destino inválido.");
+  const json = await readFile(join(pasta, "manifest.json"), "utf8");
+  const pedidas = new Set(pedido.tabelas ?? []);
+  const escolhidas = tabelasDoManifesto(json).filter((t) => pedidas.has(`${t.schema}.${t.tabela}`));
+  if (escolhidas.length === 0) {
+    throw new Error("Nenhuma das tabelas escolhidas está no manifesto deste backup.");
+  }
+  const nomes = nomesNoDestino(escolhidas);
+  const chave = (t: { schema: string; tabela: string }) => `${t.schema}.${t.tabela}`;
+  const seletor = new SeletorDeTabelas(
+    new Map(escolhidas.map((t, i) => [chave(t), nomes[i] ?? t.tabela])),
+    schema,
+  );
+  const dados = join(pasta, "tabelas.sql");
+  await filtrarArquivo(join(pasta, "data.sql"), dados, (linha) => seletor.linha(linha));
+  await rm(join(pasta, "data.sql"), { force: true });
+
+  // Manifestos antigos não trazem as colunas: usa as do cabeçalho do COPY, em texto.
+  const colunas = colunasDoManifesto(json);
+  const estrutura = escolhidas.map((t) => {
+    const doManifesto = colunas.get(chave(t)) ?? [];
+    return {
+      ...t,
+      colunas: doManifesto.length
+        ? doManifesto
+        : (seletor.colunas.get(chave(t)) ?? []).map((nome) => ({ nome, tipo: "text" })),
+    };
+  });
+  const arquivoEstrutura = join(pasta, "estrutura.sql");
+  await writeFile(arquivoEstrutura, scriptDaEstrutura(schema, estrutura, nomes));
+  ferramentas.log(`  ${escolhidas.length} tabela(s) para o schema ${schema}`);
+
+  await psqlNoDestino(
+    conexao,
+    [
+      "--single-transaction", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=terse", "-q",
+      "-f", arquivoEstrutura, "-f", dados,
+    ],
+    ferramentas,
+  );
+  ferramentas.log("  tabelas restauradas no destino");
+
+  const noDestino = escolhidas.map((t, i) => ({ schema, tabela: nomes[i] ?? t.tabela, linhas: t.linhas }));
+  const script = join(pasta, "contagem.sql");
+  await writeFile(script, scriptDeContagem(noDestino));
+  const saida = await psqlNoDestino(
+    conexao,
+    ["-A", "-t", "-F", SEPARADOR_PSQL, "-v", "ON_ERROR_STOP=0", "-f", script],
+    ferramentas,
+  );
+  const contadas = lerContagens(saida, noDestino);
+  const contagens = new Map(
+    escolhidas.map((t, i) => [chave(t), contadas.get(chave(noDestino[i] ?? t)) ?? null]),
+  );
+  return avaliarRestauracao(escolhidas, contagens, null, Date.now() - inicio);
+}
+
 /**
  * Restaura o backup no projeto de destino e confere as linhas. Lança nos erros antes da
  * conferência (secret, download, chave, comando padrão); a action registra como falha.
@@ -196,6 +295,7 @@ export async function restaurarNoDestino(
       "roles.sql", "schema.sql", "data.sql", "manifest.json",
     ]);
     await rm(pacote, { force: true });
+    if (pedido.tabelas) return await restaurarTabelas(conexao, pasta, pedido, ferramentas, inicio);
     const tabelas = tabelasDoManifesto(await readFile(join(pasta, "manifest.json"), "utf8"));
     // Backups de antes da v1.2.0 trazem COPY vazios de tabelas que o postgres não escreve.
     const omitidos = await ferramentas.tirarCopyVazios(join(pasta, "data.sql"));

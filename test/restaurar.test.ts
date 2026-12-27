@@ -6,12 +6,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+  colunasDoManifesto,
   ConexaoInvalida,
   lerChavePrivada,
   lerConexao,
   lerContagens,
+  nomesNoDestino,
   resumoDoErroPsql,
+  scriptDaEstrutura,
   scriptDeContagem,
+  SeletorDeTabelas,
   SEPARADOR_PSQL,
   tabelasDoManifesto,
 } from "../src/regras.ts";
@@ -104,7 +108,12 @@ describe("restaurarNoDestino", () => {
     SUPABACKUPS_RESTAURAR_X_DESTINO: `postgresql://postgres.${DESTINO}:s3nha@${POOLER}:5432/postgres`,
   };
 
-  function ferramentas(contagem: string, falhaNoComando?: string) {
+  function ferramentas(
+    contagem: string,
+    falhaNoComando?: string,
+    pacote: { data?: string; manifesto?: string } = {},
+  ) {
+    const scripts: Record<string, string> = {};
     const comandos: string[][] = [];
     const mascarados: string[] = [];
     let chaveVista = "";
@@ -118,9 +127,9 @@ describe("restaurarNoDestino", () => {
         if (comando[0] === "tar") {
           const pasta = comando[4] as string;
           for (const nome of ["roles.sql", "schema.sql", "data.sql"]) {
-            await writeFile(join(pasta, nome), `-- ${nome}`);
+            await writeFile(join(pasta, nome), nome === "data.sql" && pacote.data ? pacote.data : `-- ${nome}`);
           }
-          await writeFile(join(pasta, "manifest.json"), manifesto);
+          await writeFile(join(pasta, "manifest.json"), pacote.manifesto ?? manifesto);
         }
         return "";
       },
@@ -131,6 +140,12 @@ describe("restaurarNoDestino", () => {
       executar: async (comando, env) => {
         comandos.push(comando);
         expect(env["PGPASSWORD"]).toBe("s3nha");
+        for (const [i, arg] of comando.entries()) {
+          if (arg === "-f") {
+            const caminho = comando[i + 1] as string;
+            scripts[caminho.split(/[\\/]/).pop() as string] = await readFile(caminho, "utf8");
+          }
+        }
         if (comando.includes("--single-transaction")) {
           return falhaNoComando
             ? { saida: "", erro: falhaNoComando, codigo: 3 }
@@ -139,7 +154,7 @@ describe("restaurarNoDestino", () => {
         return { saida: contagem, erro: "", codigo: 0 };
       },
     };
-    return { f, comandos, mascarados, chave: () => chaveVista };
+    return { f, comandos, mascarados, scripts, chave: () => chaveVista };
   }
 
   const pedido = (caminho = "/pacote") => ({
@@ -199,5 +214,145 @@ describe("restaurarNoDestino", () => {
     await expect(
       restaurarNoDestino({}, "x", "SUPABACKUPS_RESTAURAR_X_DESTINO", pedido(), temp, t.f),
     ).rejects.toThrow(ConexaoInvalida);
+  });
+});
+
+describe("restauração por tabela", () => {
+  it("dá nomes únicos no schema novo", () => {
+    expect(
+      nomesNoDestino([
+        { schema: "public", tabela: "pedidos" },
+        { schema: "public", tabela: "itens" },
+        { schema: "app", tabela: "itens" },
+      ]),
+    ).toEqual(["pedidos", "public__itens", "app__itens"]);
+  });
+
+  it("separa só os COPY escolhidos, apontando para o schema novo", () => {
+    const seletor = new SeletorDeTabelas(new Map([["public.a", "a"]]), "restaurado_20261227_0600");
+    const saida = [
+      "SET statement_timeout = 0;",
+      'COPY "public"."a" ("id", "nome com ""aspas""") FROM stdin;',
+      "1\tx",
+      "\\.",
+      'COPY "public"."b" ("id") FROM stdin;',
+      "COPY falso dentro dos dados",
+      "\\.",
+    ].flatMap((l) => seletor.linha(l));
+    expect(saida).toEqual([
+      'COPY "restaurado_20261227_0600"."a" ("id", "nome com ""aspas""") FROM stdin;',
+      "1\tx",
+      "\\.",
+    ]);
+    expect(seletor.colunas.get("public.a")).toEqual(["id", 'nome com "aspas"']);
+  });
+
+  it("cria o schema e as tabelas com os tipos do backup, e em texto se o tipo faltar", () => {
+    const script = scriptDaEstrutura(
+      "restaurado_20261227_0600",
+      [{ schema: "public", tabela: "a", colunas: [{ nome: "it's", tipo: "public.status" }] }],
+      ["a"],
+    );
+    expect(script).toContain('create schema "restaurado_20261227_0600";');
+    expect(script).toContain(
+      `execute 'create table "restaurado_20261227_0600"."a" ("it''s" public.status)';`,
+    );
+    expect(script).toContain(`execute 'create table "restaurado_20261227_0600"."a" ("it''s" text)';`);
+    expect(() => scriptDaEstrutura("public", [], [])).toThrow("schema");
+  });
+
+  it("lê as colunas do manifesto", () => {
+    const colunas = colunasDoManifesto(
+      JSON.stringify({ tabelas: [{ schema: "public", tabela: "a", colunas: [{ nome: "id", tipo: "bigint" }] }] }),
+    );
+    expect(colunas.get("public.a")).toEqual([{ nome: "id", tipo: "bigint" }]);
+  });
+});
+
+describe("restaurarNoDestino por tabela", () => {
+  const servidor = Bun.serve({ port: 0, fetch: () => new Response("cifrado") });
+  afterAll(() => servidor.stop(true));
+
+  it("aplica só a estrutura e os dados das tabelas escolhidas e confere as linhas", async () => {
+    const temp = await mkdtemp(join(tmpdir(), "sb-tab-"));
+    const data = [
+      'COPY "public"."a" ("id") FROM stdin;',
+      "1",
+      "2",
+      "\\.",
+      'COPY "public"."b" ("id") FROM stdin;',
+      "9",
+      "\\.",
+    ].join("\n");
+    const manifesto = JSON.stringify({
+      tabelas: [
+        { schema: "public", tabela: "a", linhas: 2, colunas: [{ nome: "id", tipo: "bigint" }] },
+        { schema: "public", tabela: "b", linhas: 1, colunas: [{ nome: "id", tipo: "bigint" }] },
+      ],
+    });
+    const segredos = {
+      CHAVE: CHAVE,
+      DESTINO: `postgresql://postgres.${REF}:s3nha@${POOLER}:5432/postgres`,
+    };
+    const fakes = (() => {
+      const scripts: Record<string, string> = {};
+      const comandos: string[][] = [];
+      const f: Ferramentas = {
+        rodar: async (comando) => {
+          if (comando[0] === "age") await writeFile(comando[5] as string, "pacote");
+          if (comando[0] === "tar") {
+            const pasta = comando[4] as string;
+            await writeFile(join(pasta, "data.sql"), data);
+            await writeFile(join(pasta, "manifest.json"), manifesto);
+          }
+          return "";
+        },
+        mascarar: () => {},
+        ambientePostgres: () => ({}),
+        tirarCopyVazios: async () => 0,
+        log: () => {},
+        executar: async (comando) => {
+          comandos.push(comando);
+          for (const [i, arg] of comando.entries()) {
+            if (arg === "-f") {
+              const caminho = comando[i + 1] as string;
+              scripts[caminho.split(/[\\/]/).pop() as string] = await readFile(caminho, "utf8");
+            }
+          }
+          if (comando.includes("--single-transaction")) return { saida: "", erro: "", codigo: 0 };
+          return { saida: `0${SEPARADOR_PSQL}2\n`, erro: "", codigo: 0 };
+        },
+      };
+      return { f, scripts, comandos };
+    })();
+    // O destino pode ser o próprio projeto do backup: só um schema novo é criado.
+    const validacao = await restaurarNoDestino(
+      segredos,
+      "x",
+      "DESTINO",
+      {
+        secretChave: "CHAVE",
+        destinoRef: REF,
+        url: `http://localhost:${servidor.port}/`,
+        tabelas: ["public.a"],
+        schema: "restaurado_20261227_0600",
+      },
+      temp,
+      fakes.f,
+    );
+    expect(validacao).toMatchObject({ situacao: "ok", tabelas: 1, divergencias: [] });
+    const padrao = fakes.comandos.find((c) => c.includes("--single-transaction")) ?? [];
+    expect(padrao.filter((a) => a.endsWith(".sql")).map((a) => a.split(/[\\/]/).pop())).toEqual([
+      "estrutura.sql",
+      "tabelas.sql",
+    ]);
+    expect(padrao).not.toContain("SET session_replication_role = replica");
+    expect(fakes.scripts["tabelas.sql"]).toBe(
+      'COPY "restaurado_20261227_0600"."a" ("id") FROM stdin;\n1\n2\n\\.\n',
+    );
+    expect(fakes.scripts["contagem.sql"]).toBe(
+      'select 0, count(*) from "restaurado_20261227_0600"."a";',
+    );
+    expect(await readdir(temp)).toEqual([]);
   });
 });

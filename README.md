@@ -37,6 +37,10 @@ minutos, e faz o backup lógico dos seus projetos Supabase.
    seu navegador e apagados pelo painel no fim. A chave vai para um arquivo só do runner,
    apagado logo depois de abrir o pacote, e a pasta com os arquivos SQL é apagada no fim. O
    painel recebe só a situação e as contagens; um erro do `psql` vai só pela primeira linha.
+   Por tabela, só as tabelas escolhidas voltam, num schema novo do destino
+   (`restaurado_AAAAMMDD_HHMM`, pela data do backup): a action cria cada tabela com as colunas e
+   os tipos do manifesto (em texto, se um tipo não existir no destino), copia só os blocos
+   `COPY` delas do `data.sql` e confere as linhas, sem tocar nas tabelas atuais.
 9. Na migração entre projetos (mesmo recurso do plano), disparada pelo painel com o projeto de
    destino: faz o dump da origem naquele momento, com o usuário de leitura (como no backup),
    aplica no destino com o mesmo comando padrão e compara as linhas de cada tabela da origem com

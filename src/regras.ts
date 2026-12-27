@@ -411,3 +411,144 @@ export function resumoDoErroPsql(saida: string): string {
   if (!linha) return "o psql parou sem mensagem de erro";
   return linha.replace(/^psql:\S*\/([^/\s]+\.sql:\d+):/, "$1:").trim();
 }
+
+// ---------------------------------------------------------------------------
+// Restauração por tabela (src/restaurar.ts, migration 0032 do painel)
+// ---------------------------------------------------------------------------
+
+export const SCHEMA_RESTAURADO = /^restaurado_\d{8}_\d{4}$/;
+
+export interface ColunaDoManifesto {
+  nome: string;
+  /** Tipo declarado (format_type), ex.: numeric(10,2), public.status. */
+  tipo: string;
+}
+
+/** Colunas de cada tabela do manifest.json, pela chave schema.tabela. */
+export function colunasDoManifesto(json: string): Map<string, ColunaDoManifesto[]> {
+  const manifesto = JSON.parse(json) as { tabelas?: unknown };
+  const colunas = new Map<string, ColunaDoManifesto[]>();
+  for (const item of Array.isArray(manifesto.tabelas) ? manifesto.tabelas : []) {
+    const t = item as { schema?: unknown; tabela?: unknown; colunas?: unknown } | null;
+    if (typeof t?.schema !== "string" || typeof t.tabela !== "string") continue;
+    const lista = Array.isArray(t.colunas) ? t.colunas : [];
+    colunas.set(
+      `${t.schema}.${t.tabela}`,
+      lista.flatMap((c) => {
+        const coluna = c as { nome?: unknown; tipo?: unknown } | null;
+        return typeof coluna?.nome === "string" && coluna.nome
+          ? [{ nome: coluna.nome, tipo: typeof coluna.tipo === "string" ? coluna.tipo : "" }]
+          : [];
+      }),
+    );
+  }
+  return colunas;
+}
+
+/**
+ * Nome de cada tabela no schema novo: o mesmo nome, ou schema__tabela quando duas tabelas
+ * escolhidas têm o mesmo nome em schemas diferentes.
+ */
+export function nomesNoDestino(tabelas: { schema: string; tabela: string }[]): string[] {
+  const vezes = new Map<string, number>();
+  for (const t of tabelas) vezes.set(t.tabela, (vezes.get(t.tabela) ?? 0) + 1);
+  return tabelas.map((t) => ((vezes.get(t.tabela) ?? 0) > 1 ? `${t.schema}__${t.tabela}` : t.tabela));
+}
+
+function aspas(nome: string): string {
+  return `"${nome.replaceAll('"', '""')}"`;
+}
+
+/**
+ * Cria o schema novo (falha se ele já existir: nada é sobrescrito) e cada tabela só com as
+ * colunas, nos tipos do backup. Se um tipo não existir no destino, a tabela é criada com todas
+ * as colunas em texto. Sem chaves, padrões nem gatilhos: são cópias para conferir e recuperar.
+ */
+export function scriptDaEstrutura(
+  schema: string,
+  tabelas: { schema: string; tabela: string; colunas: ColunaDoManifesto[] }[],
+  nomes: string[],
+): string {
+  if (!SCHEMA_RESTAURADO.test(schema)) throw new Error("schema de destino inválido");
+  const literal = (sql: string) => `'${sql.replaceAll("'", "''")}'`;
+  const linhas = [`create schema ${aspas(schema)};`];
+  tabelas.forEach((t, i) => {
+    if (t.colunas.length === 0) return;
+    const alvo = `${aspas(schema)}.${aspas(nomes[i] ?? t.tabela)}`;
+    const tipadas = t.colunas.map((c) => `${aspas(c.nome)} ${c.tipo || "text"}`).join(", ");
+    const texto = t.colunas.map((c) => `${aspas(c.nome)} text`).join(", ");
+    // O corpo do DO vai entre $sb$; os comandos, como literais com as aspas dobradas.
+    const corpo = [
+      "begin",
+      `  execute ${literal(`create table ${alvo} (${tipadas})`)};`,
+      "exception when others then",
+      `  execute ${literal(`create table ${alvo} (${texto})`)};`,
+      "end",
+    ].join("\n");
+    if (corpo.includes("$sb$")) throw new Error("nome de coluna inesperado");
+    linhas.push(`do $sb$\n${corpo}\n$sb$;`);
+  });
+  return `${linhas.join("\n")}\n`;
+}
+
+const CABECALHO_COPY = /^COPY (.+?)( \((.*)\))? FROM stdin;$/;
+
+/** Colunas da lista do COPY (já com aspas, como o pg_dump escreve), sem as aspas. */
+function colunasDoCopy(lista: string): string[] {
+  const nomes: string[] = [];
+  let atual = "";
+  let entreAspas = false;
+  for (let i = 0; i < lista.length; i++) {
+    const c = lista[i];
+    if (c === '"') {
+      if (entreAspas && lista[i + 1] === '"') {
+        atual += '"';
+        i++;
+      } else {
+        entreAspas = !entreAspas;
+      }
+    } else if (c === "," && !entreAspas) {
+      nomes.push(atual.trim());
+      atual = "";
+    } else {
+      atual += c;
+    }
+  }
+  if (atual.trim()) nomes.push(atual.trim());
+  return nomes;
+}
+
+/**
+ * Passa pelo data.sql e devolve só os blocos COPY das tabelas escolhidas, com o cabeçalho
+ * apontando para a tabela no schema novo. Guarda as colunas de cada cabeçalho (para os
+ * manifestos antigos, sem colunas).
+ */
+export class SeletorDeTabelas {
+  private estado: "fora" | "copiando" | "pulando" = "fora";
+  readonly colunas = new Map<string, string[]>();
+
+  constructor(
+    private readonly destinos: Map<string, string>,
+    private readonly schema: string,
+  ) {}
+
+  linha(texto: string): string[] {
+    if (this.estado !== "fora") {
+      const copiando = this.estado === "copiando";
+      if (texto === "\\.") this.estado = "fora";
+      return copiando ? [texto] : [];
+    }
+    const cabecalho = CABECALHO_COPY.exec(texto);
+    if (!cabecalho?.[1]) return [];
+    const { schema, tabela } = separarIdentificador(cabecalho[1]);
+    const chave = `${schema}.${tabela}`;
+    const destino = this.destinos.get(chave);
+    if (!destino) {
+      this.estado = "pulando";
+      return [];
+    }
+    this.colunas.set(chave, colunasDoCopy(cabecalho[3] ?? ""));
+    this.estado = "copiando";
+    return [`COPY ${aspas(this.schema)}.${aspas(destino)}${cabecalho[2] ?? ""} FROM stdin;`];
+  }
+}
