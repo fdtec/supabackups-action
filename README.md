@@ -23,6 +23,12 @@ minutos, e faz o backup lógico dos seus projetos Supabase.
    manifesto. O teste usa os arquivos antes da criptografia, então não precisa da chave privada;
    o painel recebe só o resultado (situação, tabelas e diferenças de contagem). O contêiner é
    apagado no fim, e uma versão do Postgres sem imagem de teste fica como "pulado".
+7. Com a cópia do Storage ligada no painel (nos planos com backup do Storage), copia os arquivos
+   dos buckets que ainda não estão guardados. A lista vem do próprio banco (`storage.objects`),
+   e cada arquivo é lido pelo S3 do Storage com as chaves do secret `SUPABACKUPS_STORAGE_<REF>`
+   (só leitura: a action nunca grava nem apaga no seu Storage), criptografado com a sua chave
+   `age` e enviado com um nome opaco. Os nomes reais ficam só no `storage.json`, dentro do
+   pacote criptografado. A falha do Storage não derruba o backup do banco.
 
 No teste de conexão, ela roda só duas consultas fixas de leitura (papel do usuário e tabelas com
 permissão de escrita) e manda o resultado ao painel. Antes de cada backup, ela repete as duas consultas: se a conexão

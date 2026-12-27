@@ -15,7 +15,9 @@
  *     entregou e resultado ao painel, que confere os arquivos e cuida da retenção; quando o
  *     painel pede (testarRestauracao, uma vez por semana), restaura os .sql ainda em texto num
  *     contêiner supabase/postgres descartável e compara as linhas com o manifesto
- *     (src/restauracao.ts), antes de apagá-los;
+ *     (src/restauracao.ts), antes de apagá-los; com storage no job, copia antes do pacote os
+ *     arquivos do Storage que ainda não estão guardados (src/storage.ts, worker-storage), com
+ *     nomes opacos, e põe a lista com os nomes reais (storage.json) dentro do pacote;
  *   - teste_conexao: duas consultas fixas de leitura (papel do usuário e tabelas com escrita),
  *     cujo resultado o painel avalia.
  *
@@ -61,6 +63,13 @@ import {
   tipoParquet,
 } from "./parquet.ts";
 import { testarRestauracao } from "./restauracao.ts";
+import {
+  copiarStorage,
+  lerSegredoStorage,
+  type ResumoDoStorage,
+  type SegredoStorage,
+  testarChaves,
+} from "./storage.ts";
 
 const CA_SUPABASE = new URL("../supabase-ca-2021.crt", import.meta.url).pathname;
 const SECRET_TOKEN = "SUPABACKUPS_WORKER_TOKEN";
@@ -78,6 +87,25 @@ interface Job {
   envio?: { url: string; caminho: string };
   /** O painel pede o teste automático de restauração neste backup (src/restauracao.ts). */
   testarRestauracao?: boolean;
+  /** Chaves S3 do Storage do projeto (secret SUPABACKUPS_STORAGE_<REF>; src/storage.ts). */
+  storage?: { secret: string };
+}
+
+/** Chaves do Storage do job, já mascaradas; o erro vai para o resumo, sem derrubar o backup. */
+function storageDoJob(
+  segredos: Record<string, string>,
+  job: Job,
+): { segredo: SegredoStorage } | { erro: string } | null {
+  if (!job.storage) return null;
+  try {
+    const valor = segredo(segredos, job.storage.secret, "Grave as chaves do Storage no painel.");
+    mascarar(valor);
+    const lido = lerSegredoStorage(valor, job.ref);
+    for (const parte of [lido.segredo, lido.chaveId, lido.sal]) mascarar(parte);
+    return { segredo: lido };
+  } catch (erro) {
+    return { erro: erroLimpo(erro) };
+  }
 }
 
 interface RespostaJobs {
@@ -519,7 +547,13 @@ async function conferirAntesDoDump(token: string, job: Job, conexao: Conexao): P
   }
 }
 
-async function backup(token: string, job: Job, conexao: Conexao, chaveAge: string) {
+async function backup(
+  token: string,
+  job: Job,
+  conexao: Conexao,
+  chaveAge: string,
+  storage: ReturnType<typeof storageDoJob>,
+) {
   if (!job.envio) throw new Error("O painel não mandou o link de envio deste backup.");
   await conferirAntesDoDump(token, job, conexao);
   mascarar(job.envio.url);
@@ -579,6 +613,51 @@ async function backup(token: string, job: Job, conexao: Conexao, chaveAge: strin
     };
     await writeFile(arquivos.manifesto, JSON.stringify(manifesto, null, 2));
 
+    // Arquivos do Storage (incremental, nomes opacos); a lista com os nomes vai no pacote.
+    let resumoStorage: ResumoDoStorage | null = null;
+    const comStorage = storage !== null;
+    if (storage && "erro" in storage) {
+      resumoStorage = {
+        situacao: "falha",
+        buckets: 0,
+        arquivos: 0,
+        bytes: 0,
+        novos: 0,
+        falhas: 0,
+        erro: storage.erro,
+      };
+      await writeFile(join(pasta, "storage.json"), JSON.stringify({ formato: 1, erro: storage.erro }));
+    } else if (storage) {
+      const pastaStorage = join(pasta, "storage");
+      await mkdir(pastaStorage, { recursive: true });
+      const { resumo, itens } = await copiarStorage(storage.segredo, {
+        consultar: (sql) =>
+          rodar(
+            ["psql", conexao.urlSemSenha, "-X", "-A", "-t", "-c", sql],
+            ambientePostgres(conexao),
+          ),
+        painel: (corpo) =>
+          painel(token, "worker-storage", { ...corpo, execucaoId: job.execucaoId }),
+        criptografar: async (entrada, saida) => {
+          await rodar(["age", "-r", chaveAge, "-o", saida, entrada]);
+        },
+        pasta: pastaStorage,
+        log: (mensagem) => console.log(mensagem),
+        erroLimpo,
+      });
+      await rm(pastaStorage, { recursive: true, force: true });
+      resumoStorage = resumo;
+      await writeFile(
+        join(pasta, "storage.json"),
+        JSON.stringify({ formato: 1, criadoEm: new Date().toISOString(), resumo, arquivos: itens }),
+      );
+      console.log(
+        `  storage: ${resumo.situacao}, ${resumo.arquivos} arquivo(s), ${resumo.novos} novo(s)` +
+          (resumo.falhas > 0 ? `, ${resumo.falhas} sem copiar` : "") +
+          (resumo.erro ? `: ${resumo.erro}` : ""),
+      );
+    }
+
     const pacote = join(pasta, "backup.tar.gz");
     const cifrado = join(pasta, "backup.tar.gz.age");
     await rodar([
@@ -591,6 +670,7 @@ async function backup(token: string, job: Job, conexao: Conexao, chaveAge: strin
       "schema.sql",
       "data.sql",
       "manifest.json",
+      ...(comStorage ? ["storage.json"] : []),
     ]);
     await rodar(["age", "-r", chaveAge, "-o", cifrado, pacote]);
     await rm(pacote, { force: true });
@@ -650,6 +730,7 @@ async function backup(token: string, job: Job, conexao: Conexao, chaveAge: strin
             copyVaziosOmitidos,
           },
           ...(validacao ? { validacao } : {}),
+          ...(resumoStorage ? { storage: resumoStorage } : {}),
         },
       },
     );
@@ -697,14 +778,30 @@ async function psql(conexao: Conexao, consulta: string, colunas: string[]) {
   return lerLinhasPsql(saida, colunas);
 }
 
-async function testarConexao(token: string, job: Job, conexao: Conexao) {
+async function testarConexao(
+  token: string,
+  job: Job,
+  conexao: Conexao,
+  storage: ReturnType<typeof storageDoJob>,
+) {
   const papel = await psql(conexao, CONSULTA_PAPEL, COLUNAS_PAPEL);
   const escrita = await psql(conexao, CONSULTA_ESCRITA, ["tabela"]);
+  const testeStorage = !storage
+    ? null
+    : "erro" in storage
+      ? { ok: false, erro: storage.erro }
+      : await testarChaves(storage.segredo);
+  if (testeStorage) {
+    console.log(
+      `  chaves do Storage: ${testeStorage.ok ? "aprovadas" : `recusadas (${testeStorage.erro})`}`,
+    );
+  }
   const resposta = await painel<{ ok: boolean }>(token, "worker-resultado", {
     tipo: "teste",
     execucaoId: job.execucaoId,
     papel: papel[0] ?? null,
     escrita,
+    ...(testeStorage ? { storage: testeStorage } : {}),
   });
   console.log(
     `${resposta.ok ? "✓" : "✗"} teste de conexão ${job.nome} (${job.ref}): ${resposta.ok ? "aprovado" : "reprovado"}`,
@@ -746,12 +843,12 @@ async function executar(): Promise<void> {
       mascarar(conexao.senha);
       mascarar(encodeURIComponent(conexao.senha));
       if (job.tipo === "teste_conexao") {
-        await testarConexao(token, job, conexao);
+        await testarConexao(token, job, conexao, storageDoJob(segredos, job));
       } else {
         if (!chavePublicaAge || !CHAVE_AGE.test(chavePublicaAge)) {
           throw new Error("A organização ainda não tem a chave pública age. Gere a chave no painel.");
         }
-        await backup(token, job, conexao, chavePublicaAge);
+        await backup(token, job, conexao, chavePublicaAge, storageDoJob(segredos, job));
       }
     } catch (erro) {
       falhas++;
