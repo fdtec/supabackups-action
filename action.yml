@@ -9,7 +9,8 @@ inputs:
   segredos:
     description: >-
       Secrets do repositório, como JSON: passe sempre toJSON(secrets) numa expressão do workflow. A action usa só o
-      SUPABACKUPS_WORKER_TOKEN e os SUPABACKUPS_DB_<REF> e SUPABACKUPS_STORAGE_<REF> que o painel indicar.
+      SUPABACKUPS_WORKER_TOKEN e os SUPABACKUPS_DB_<REF>, SUPABACKUPS_STORAGE_<REF> e
+      SUPABACKUPS_RESTAURAR_<EXECUÇÃO>_* que o painel indicar.
     required: true
   projeto-id:
     description: Id do projeto (vazio = rotina do dia).

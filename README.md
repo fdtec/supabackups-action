@@ -29,6 +29,14 @@ minutos, e faz o backup lógico dos seus projetos Supabase.
    (só leitura: a action nunca grava nem apaga no seu Storage), criptografado com a sua chave
    `age` e enviado com um nome opaco. Os nomes reais ficam só no `storage.json`, dentro do
    pacote criptografado. A falha do Storage não derruba o backup do banco.
+8. Na restauração pelo GitHub (nos planos com esse recurso), disparada pelo painel com o backup e
+   o projeto de destino: baixa o pacote pelo link assinado, abre com a chave privada, roda o
+   comando padrão no destino e compara as linhas de cada tabela com o manifesto. A chave privada
+   e a connection string do destino (Session Pooler, usuário `postgres`) chegam em dois secrets
+   temporários (`SUPABACKUPS_RESTAURAR_<EXECUÇÃO>_CHAVE` e `_DESTINO`), gravados selados pelo
+   seu navegador e apagados pelo painel no fim. A chave vai para um arquivo só do runner,
+   apagado logo depois de abrir o pacote, e a pasta com os arquivos SQL é apagada no fim. O
+   painel recebe só a situação e as contagens; um erro do `psql` vai só pela primeira linha.
 
 No teste de conexão, ela roda só duas consultas fixas de leitura (papel do usuário e tabelas com
 permissão de escrita) e manda o resultado ao painel. Antes de cada backup, ela repete as duas consultas: se a conexão
@@ -60,7 +68,7 @@ painel. A action usa só o `SUPABACKUPS_WORKER_TOKEN` e os `SUPABACKUPS_DB_<REF>
 | --- | --- | --- |
 | `segredos` | obrigatório | `${{ toJSON(secrets) }}` |
 | `projeto-id` | vazio | Copiar só um projeto (vazio = rotina do dia) |
-| `execucao-id` | vazio | Preenchido pelo painel no "Fazer backup agora" e no "Testar conexão" |
+| `execucao-id` | vazio | Preenchido pelo painel no "Fazer backup agora", no "Testar conexão" e na restauração |
 | `painel-url` | URL do painel | Endereço das funções do painel |
 | `postgres-versao` | `17` | Versão principal do `pg_dump` (igual ou mais nova que a dos seus projetos) |
 
@@ -105,6 +113,6 @@ no lugar de `v1`. Mudanças que quebram o uso viram `v2`.
 
 ```sh
 bun install
-bun test       # regras puras (test/regras.test.ts)
+bun test       # regras puras e os fluxos com ferramentas de mentira (test/)
 bun run check  # tipos
 ```

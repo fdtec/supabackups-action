@@ -36,9 +36,10 @@ export interface Conexao {
 
 /**
  * Confere se é a connection string do Session Pooler do próprio projeto, com o usuário de
- * leitura (mesmas regras da tela de cadastro e do PRD), e devolve a URL normalizada.
+ * leitura (mesmas regras da tela de cadastro e do PRD), e devolve a URL normalizada. Na
+ * restauração pelo GitHub, o usuário é o postgres do projeto de destino.
  */
-export function lerConexao(texto: string, ref: string): Conexao {
+export function lerConexao(texto: string, ref: string, usuarioBase = USUARIO_LEITURA): Conexao {
   const partes = FORMATO.exec(texto.trim());
   if (!partes) {
     throw new ConexaoInvalida(
@@ -48,7 +49,7 @@ export function lerConexao(texto: string, ref: string): Conexao {
   const [, usuario = "", senhaBruta = "", host = "", porta = "", banco = ""] = partes;
   const senha = decodificar(senhaBruta);
   if (senha === "" || /^\[.*\]$/.test(senha)) {
-    throw new ConexaoInvalida("Troque [YOUR-PASSWORD] pela senha do usuário supabackups_leitura.");
+    throw new ConexaoInvalida(`Troque [YOUR-PASSWORD] pela senha do usuário ${usuarioBase}.`);
   }
   const hostNormal = host.toLowerCase();
   if (!HOST_POOLER.test(hostNormal)) {
@@ -59,7 +60,7 @@ export function lerConexao(texto: string, ref: string): Conexao {
   if (porta !== "5432") {
     throw new ConexaoInvalida("Use a porta 5432 do Session Pooler, não a 6543.");
   }
-  const esperado = `${USUARIO_LEITURA}.${ref}`;
+  const esperado = `${usuarioBase}.${ref}`;
   if (decodificar(usuario) !== esperado) {
     throw new ConexaoInvalida(`O usuário da connection string deve ser ${esperado}.`);
   }
@@ -305,7 +306,7 @@ const MAXIMO_DIVERGENCIAS = 20;
 export function avaliarRestauracao(
   tabelas: TabelaContada[],
   restauradas: Map<string, number | null>,
-  imagem: string,
+  imagem: string | null,
   duracaoMs: number,
 ): Validacao {
   const divergencias = tabelas
@@ -326,4 +327,87 @@ export function avaliarRestauracao(
         : null,
     duracaoS: Math.round(duracaoMs / 1000),
   };
+}
+
+// ---------------------------------------------------------------------------
+// Restauração pelo GitHub do cliente (src/restaurar.ts)
+// ---------------------------------------------------------------------------
+
+const CHAVE_PRIVADA = /^AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}$/;
+
+/** A chave privada age do secret temporário (uma linha AGE-SECRET-KEY-1..., sem comentários). */
+export function lerChavePrivada(texto: string): string {
+  const linhas = texto
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.toUpperCase().startsWith("AGE-SECRET-KEY-"));
+  const chave = linhas.length === 1 ? (linhas[0] ?? "").toUpperCase() : "";
+  if (!CHAVE_PRIVADA.test(chave)) {
+    throw new ConexaoInvalida("A chave privada gravada para esta restauração não é uma chave age válida.");
+  }
+  return chave;
+}
+
+/** Tabelas e linhas do manifest.json do pacote (o que a restauração tem de reproduzir). */
+export function tabelasDoManifesto(json: string): TabelaContada[] {
+  let manifesto: unknown;
+  try {
+    manifesto = JSON.parse(json);
+  } catch {
+    throw new Error("O manifest.json do pacote não é um JSON válido.");
+  }
+  const lista = (manifesto as { tabelas?: unknown } | null)?.tabelas;
+  if (!Array.isArray(lista)) throw new Error("O manifest.json do pacote não traz as tabelas.");
+  return lista.flatMap((item) => {
+    const t = item as { schema?: unknown; tabela?: unknown; linhas?: unknown } | null;
+    return typeof t?.schema === "string" &&
+      typeof t.tabela === "string" &&
+      typeof t.linhas === "number" &&
+      Number.isInteger(t.linhas) &&
+      t.linhas >= 0
+      ? [{ schema: t.schema, tabela: t.tabela, linhas: t.linhas }]
+      : [];
+  });
+}
+
+function identificador(nome: string): string {
+  return `"${nome.replaceAll('"', '""')}"`;
+}
+
+/**
+ * Script de contagem das tabelas no destino: uma consulta por tabela, com o índice dela na lista
+ * (a que não existir só dá erro naquela linha; o psql roda sem ON_ERROR_STOP).
+ */
+export function scriptDeContagem(tabelas: TabelaContada[]): string {
+  return tabelas
+    .map(
+      (t, i) =>
+        `select ${i}, count(*) from ${identificador(t.schema)}.${identificador(t.tabela)};`,
+    )
+    .join("\n");
+}
+
+/** Lê a saída do script de contagem (-A -t -F SEPARADOR_PSQL): a tabela sem linha fica null. */
+export function lerContagens(saida: string, tabelas: TabelaContada[]): Map<string, number | null> {
+  const contagens = new Map<string, number | null>(
+    tabelas.map((t) => [`${t.schema}.${t.tabela}`, null]),
+  );
+  for (const linha of saida.split("\n")) {
+    const [indice, total] = linha.trim().split(SEPARADOR_PSQL);
+    const t = tabelas[Number(indice)];
+    if (t && indice !== "" && /^\d+$/.test(total ?? "")) {
+      contagens.set(`${t.schema}.${t.tabela}`, Number(total));
+    }
+  }
+  return contagens;
+}
+
+/**
+ * Só a primeira linha ERROR da saída do psql, sem o caminho da pasta temporária: o detalhe
+ * (DETAIL, CONTEXT) pode trazer valores das linhas e não vai para o painel.
+ */
+export function resumoDoErroPsql(saida: string): string {
+  const linha = saida.split("\n").find((l) => l.includes("ERROR:"));
+  if (!linha) return "o psql parou sem mensagem de erro";
+  return linha.replace(/^psql:\S*\/([^/\s]+\.sql:\d+):/, "$1:").trim();
 }

@@ -19,7 +19,10 @@
  *     arquivos do Storage que ainda não estão guardados (src/storage.ts, worker-storage), com
  *     nomes opacos, e põe a lista com os nomes reais (storage.json) dentro do pacote;
  *   - teste_conexao: duas consultas fixas de leitura (papel do usuário e tabelas com escrita),
- *     cujo resultado o painel avalia.
+ *     cujo resultado o painel avalia;
+ *   - restauracao: baixa o pacote pelo link assinado, abre com a chave privada do secret
+ *     temporário, restaura no projeto de destino com o comando padrão e compara as linhas com
+ *     o manifesto (src/restaurar.ts); o painel apaga os secrets temporários no fim.
  *
  * A connection string, a senha e o conteúdo do banco nunca saem do runner: o painel recebe só o
  * arquivo criptografado (que ele não abre), contagens e mensagens de erro já sem segredos.
@@ -63,6 +66,7 @@ import {
   tipoParquet,
 } from "./parquet.ts";
 import { testarRestauracao } from "./restauracao.ts";
+import { type PedidoDeRestauracao, restaurarNoDestino } from "./restaurar.ts";
 import {
   copiarStorage,
   lerSegredoStorage,
@@ -80,8 +84,11 @@ interface Job {
   projetoId: string;
   nome: string;
   ref: string;
-  tipo: "backup" | "teste_conexao";
-  /** Nome do secret com a connection string (ex.: SUPABACKUPS_DB_<REF>). */
+  tipo: "backup" | "teste_conexao" | "restauracao";
+  /**
+   * Nome do secret com a connection string (ex.: SUPABACKUPS_DB_<REF>); na restauração, o do
+   * secret temporário com a connection string do destino.
+   */
   secret: string;
   /** Só no backup: link assinado de envio (PUT) e o caminho do arquivo no armazenamento. */
   envio?: { url: string; caminho: string };
@@ -89,6 +96,8 @@ interface Job {
   testarRestauracao?: boolean;
   /** Chaves S3 do Storage do projeto (secret SUPABACKUPS_STORAGE_<REF>; src/storage.ts). */
   storage?: { secret: string };
+  /** Só na restauração pelo GitHub (src/restaurar.ts). */
+  restauracao?: PedidoDeRestauracao;
 }
 
 /** Chaves do Storage do job, já mascaradas; o erro vai para o resumo, sem derrubar o backup. */
@@ -809,6 +818,31 @@ async function testarConexao(
   if (!resposta.ok) process.exitCode = 1;
 }
 
+async function restaurar(token: string, segredos: Record<string, string>, job: Job) {
+  if (!job.restauracao) throw new Error("O painel não mandou os dados da restauração.");
+  console.log(`Restaurando um backup de ${job.nome} (${job.ref}) em ${job.restauracao.destinoRef}`);
+  const validacao = await restaurarNoDestino(
+    segredos,
+    job.execucaoId,
+    job.secret,
+    job.restauracao,
+    TEMP,
+    { rodar, mascarar, ambientePostgres, tirarCopyVazios, log: (texto) => console.log(texto) },
+  );
+  const resposta = await painel<{ ok: boolean }>(token, "worker-resultado", {
+    tipo: "restauracao",
+    execucaoId: job.execucaoId,
+    validacao,
+  });
+  console.log(
+    `${resposta.ok ? "✓" : "✗"} restauração em ${job.restauracao.destinoRef}: ` +
+      (validacao.situacao === "ok"
+        ? `${validacao.tabelas} tabelas conferidas com o manifesto (${validacao.duracaoS} s)`
+        : `${validacao.divergencias.length} tabela(s) com contagem diferente do manifesto`),
+  );
+  if (!resposta.ok) process.exitCode = 1;
+}
+
 async function guardarAbertas(ids: string[]): Promise<void> {
   await writeFile(ARQUIVO_ABERTAS, JSON.stringify(ids));
 }
@@ -822,7 +856,10 @@ async function executar(): Promise<void> {
   const { chavePublicaAge, jobs } = await painel<RespostaJobs>(token, "worker-jobs", {
     ...(execucaoId ? { execucaoId } : projetoId ? { projetoId } : {}),
   });
-  for (const job of jobs) if (job.envio) mascarar(job.envio.url);
+  for (const job of jobs) {
+    if (job.envio) mascarar(job.envio.url);
+    if (job.restauracao) mascarar(job.restauracao.url);
+  }
   console.log(`${jobs.length} job(s) nesta execução.`);
 
   const abertas = jobs.map((j) => j.execucaoId);
@@ -835,6 +872,12 @@ async function executar(): Promise<void> {
         execucaoId: job.execucaoId,
         githubRunId: Number(process.env["GITHUB_RUN_ID"] ?? 0),
       });
+      if (job.tipo === "restauracao") {
+        await restaurar(token, segredos, job);
+        abertas.splice(abertas.indexOf(job.execucaoId), 1);
+        await guardarAbertas(abertas);
+        continue;
+      }
       const conexao = lerConexao(
         segredo(segredos, job.secret, "Grave a connection string do projeto no painel."),
         job.ref,
